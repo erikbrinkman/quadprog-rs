@@ -324,6 +324,25 @@ pub fn solve_qp(
         return Err(Error::InvalidASize);
     }
 
+    if n == 0 {
+        // with no variables every constraint reads `0 = b` or `0 <= b`
+        let feasible = bvec
+            .iter()
+            .enumerate()
+            .all(|(ind, &bvi)| if ind < meq { bvi == 0.0 } else { bvi >= 0.0 });
+        return if feasible {
+            Ok(Solution {
+                obj: 0.0,
+                sol: Vec::new(),
+                lagr: vec![0.0; q],
+                iact: Vec::new(),
+                iter: 0,
+            })
+        } else {
+            Err(Error::Infeasible)
+        };
+    }
+
     // NOTE we allocate all the work space in one go to remove unnecessary applications
     let mut work = vec![0.0; n + n + r + r * (r + 1) / 2 + q + q];
     let (dv, rest) = work.split_at_mut(n);
@@ -1177,6 +1196,16 @@ mod tests {
         let err = solve_qp(&mut [1.], &[0.], &[-1., 1.], &[-1., -1.], 0, false).unwrap_err();
         assert_eq!(err, Error::Infeasible);
         assert_eq!(err.to_string(), "optimization is infeasible");
+    }
+
+    #[test]
+    fn it_works_without_variables() {
+        let res = solve_qp(&mut [], &[], &[], &[0., 1.], 1, false).unwrap();
+        verify_solution(&res, 0., vec![], vec![0., 0.], vec![], 0);
+        for b in [[1., 0.], [0., -1.]] {
+            let err = solve_qp(&mut [], &[], &[], &b, 1, false).unwrap_err();
+            assert_eq!(err, Error::Infeasible);
+        }
     }
 
     // Regression test for the reverse_step direction bug: when an equality constraint
