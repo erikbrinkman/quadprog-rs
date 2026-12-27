@@ -27,6 +27,16 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
     result
 }
 
+/// euclidean norm of a vector, even when the squares overflow or underflow
+fn norm(vec: &[f64]) -> f64 {
+    let squared = dot(vec, vec);
+    if squared.is_normal() {
+        squared.sqrt()
+    } else {
+        vec.iter().fold(0.0_f64, |acc, &val| acc.hypot(val))
+    }
+}
+
 /// scale a vector
 fn scal(mult: f64, vec: &mut [f64]) {
     for val in vec {
@@ -386,7 +396,7 @@ pub fn solve_qp(
     // Calculate the norm of each column of the C matrix.
     // This will be used in our pivoting rule.
     for (nbvi, arow) in nbv.iter_mut().zip(amat.chunks_exact(n)) {
-        *nbvi = dot(arow, arow).sqrt();
+        *nbvi = norm(arow);
     }
 
     let mut iadd;
@@ -551,7 +561,7 @@ pub fn solve_qp(
     clippy::implicit_clone
 )]
 mod tests {
-    use super::{Error, Solution, qr_delete, solve_qp};
+    use super::{Error, Solution, norm, qr_delete, solve_qp};
     use approx::assert_relative_eq;
 
     #[test]
@@ -1196,6 +1206,23 @@ mod tests {
         let err = solve_qp(&mut [1.], &[0.], &[-1., 1.], &[-1., -1.], 0, false).unwrap_err();
         assert_eq!(err, Error::Infeasible);
         assert_eq!(err.to_string(), "optimization is infeasible");
+    }
+
+    #[test]
+    fn norm_works_when_squares_overflow_or_underflow() {
+        for scale in [0., 1e-200, 1., 1e200] {
+            let size = norm(&[3. * scale, -4. * scale]);
+            assert_relative_eq!(size, 5. * scale, epsilon = 0., max_relative = 1e-15);
+        }
+        assert_eq!(norm(&[f64::INFINITY, 1.]), f64::INFINITY);
+    }
+
+    // the first constraint only holds at 1e-308, and the others at 1.5
+    #[test]
+    fn it_errors_for_contradicting_constraints_when_squares_overflow() {
+        let (a, b) = ([1e308, 1., -1.], [1., 1.5, -1.5]);
+        let err = solve_qp(&mut [1.8], &[0.5], &a, &b, 3, false).unwrap_err();
+        assert_eq!(err, Error::Infeasible);
     }
 
     #[test]
