@@ -387,12 +387,20 @@ fn qr_insert(dv: &mut [f64], zv: &mut [f64], mat: &mut [f64], noise: &mut [f64])
 /// Drop the col-1-th column of rmat.
 /// Apply orthogonal transformations to the rows of rmat to restore rmat to upper triangular form.
 /// Apply the same orthogonal transformations to the columns of qmat.
+/// Apply the same transformations to `dv`, what the rows of qmat map a constraint to.
 /// `noise` is updated as in [`rotate_rows`].
 ///
 /// Note that rmat is an r by r upper triangular matrix stored as packed columns.
 /// So the input size is r*(r+1)/2 and the output size is (r-1)*r/2.
-fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64], noise: &mut [f64]) {
-    let n = noise.len();
+fn qr_delete(
+    r: usize,
+    col: usize,
+    qmat: &mut [f64],
+    rmat: &mut [f64],
+    dv: &mut [f64],
+    noise: &mut [f64],
+) {
+    let n = dv.len();
     debug_assert_eq!(qmat.len(), n * n);
     debug_assert!(r * (r + 1) / 2 <= rmat.len());
 
@@ -417,6 +425,7 @@ fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64], noise: &m
             }
 
             left.swap_with_slice(right);
+            dv.swap(i - 1, i);
             noise.swap(i - 1, i);
         } else {
             // Compute a Givens rotation.
@@ -434,6 +443,9 @@ fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64], noise: &m
                 ind += j;
             }
 
+            let temp = gc * dv[i - 1] + gs * dv[i];
+            dv[i] = gs * dv[i - 1] - gc * dv[i];
+            dv[i - 1] = temp;
             let (left_noise, right_noise) = noise.split_at_mut(i);
             rotate_rows(
                 gc,
@@ -787,17 +799,17 @@ pub fn solve_qp(
         let mut u = 0.0;
         let reverse_step = slack > 0.0;
 
+        // Set dv = J^T n, where n is the column of C corresponding to the constraint
+        // that we are adding to the active set.
+        dot_each(qmat, aadd, dv);
+
+        // set zv = J_2 d_2, (the negative of) the step direction for the primal variable xv
+        zv.fill(0.0);
+        add_rows(&dv[iact.len()..], &qmat[iact.len() * n..], zv);
+
         let mut dropped = false;
         let mut idel: usize; // the constraint to remove from the active set
         while {
-            // Set dv = J^T n, where n is the column of C corresponding to the constraint
-            // that we are adding to the active set.
-            dot_each(qmat, aadd, dv);
-
-            // set zv = J_2 d_2, (the negative of) the step direction for the primal variable xv
-            zv.fill(0.0);
-            add_rows(&dv[iact.len()..], &qmat[iact.len() * n..], zv);
-
             // Set rv = R^-1 d_1. This is (the negative of) the step direction for the dual variable uv.
             let rv = &mut rv_mem[..iact.len()];
             rv.clone_from_slice(&dv[..iact.len()]);
@@ -900,11 +912,15 @@ pub fn solve_qp(
             partial_step
         } {
             // Remove constraint idel from the active set.
-            qr_delete(iact.len(), idel + 1, qmat, rmat, noise);
+            qr_delete(iact.len(), idel + 1, qmat, rmat, dv, noise);
             dropped = true;
             // NOTE for some reason swap_remove doesn't perform better
             uv.copy_within(idel + 1..iact.len(), idel);
             iact.remove(idel);
+
+            // that moved one row into J_2, which adds its part to the step
+            let freed = iact.len();
+            axpy(dv[freed], &qmat[freed * n..(freed + 1) * n], zv);
 
             // NOTE we only need to execute this if t2 < inf but executing it doesn't actually take
             // any more time, and the code is simpler
@@ -968,7 +984,7 @@ mod tests {
         // so the inner loop hits the early-continue branch.
         let mut qmat = [1.0, 0.0, 0.0, 1.0];
         let mut rmat = [0.0, 1.0, 0.0];
-        qr_delete(2, 0, &mut qmat, &mut rmat, &mut [1.0, 1.0]);
+        qr_delete(2, 0, &mut qmat, &mut rmat, &mut [1.0, 1.0], &mut [1.0, 1.0]);
     }
 
     fn assert_slices_eq(actual: &[f64], expected: &[f64]) {
