@@ -10,10 +10,11 @@ const ROUNDING_TOL: f64 = 1024.0 * f64::EPSILON;
 /// how many times below its past peak a value must be before it is recomputed
 const STALE_RATIO: f64 = 64.0;
 
-/// integer sqrt
-fn usqrt(val: usize) -> usize {
-    val.isqrt()
-}
+/// values to sum independently in [`dot`], so that it compiles to vector code
+const LANES: usize = 8;
+
+/// rows to combine in one pass, which reads and writes the other operand less often
+const ROWS: usize = 4;
 
 /// y = a * x + y
 fn axpy(a: f64, x: &[f64], y: &mut [f64]) {
@@ -24,13 +25,100 @@ fn axpy(a: f64, x: &[f64], y: &mut [f64]) {
 }
 
 /// dot product of two vectors
+#[inline]
 fn dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
-    let mut result = 0.0;
-    for (xi, yi) in x.iter().zip(y) {
-        result += xi * yi;
+    let split = x.len() - x.len() % LANES;
+    let mut result = dot_short(&x[split..], &y[split..]);
+    if split > 0 {
+        result += dot_lanes(&x[..split], &y[..split]);
     }
     result
+}
+
+/// [`dot`] for vectors that don't fill any lanes
+#[inline]
+fn dot_short(x: &[f64], y: &[f64]) -> f64 {
+    x.iter().zip(y).fold(0.0, |acc, (xi, yi)| acc + xi * yi)
+}
+
+/// [`dot`] for vectors that fill whole lanes
+fn dot_lanes(x: &[f64], y: &[f64]) -> f64 {
+    let mut sums = [0.0; LANES];
+    for (xs, ys) in x.chunks_exact(LANES).zip(y.chunks_exact(LANES)) {
+        for ((sum, xi), yi) in sums.iter_mut().zip(xs).zip(ys) {
+            *sum += xi * yi;
+        }
+    }
+    ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]))
+}
+
+/// set each value of `out` to the dot product of a row of a matrix with `vec`
+fn dot_each(mat: &[f64], vec: &[f64], out: &mut [f64]) {
+    for (val, row) in out.iter_mut().zip(mat.chunks_exact(vec.len())) {
+        *val = dot(row, vec);
+    }
+}
+
+/// get the first [`ROWS`] rows of a matrix with `stride` columns, each cut to `len` values
+fn first_rows(mat: &[f64], stride: usize, len: usize) -> [&[f64]; ROWS] {
+    std::array::from_fn(|row| &mat[row * stride..][..len])
+}
+
+/// add the rows of a matrix, times `mults`, to a vector
+fn add_rows(mults: &[f64], mat: &[f64], vec: &mut [f64]) {
+    let n = vec.len();
+    let mut groups = mults.chunks_exact(ROWS);
+    let mut rows = mat;
+    for group in groups.by_ref() {
+        axpy_rows([group[0], group[1], group[2], group[3]], rows, n, vec);
+        rows = &rows[ROWS * n..];
+    }
+    for (row, &mult) in groups.remainder().iter().enumerate() {
+        axpy(mult, &rows[row * n..][..n], vec);
+    }
+}
+
+/// add multiples of the first [`ROWS`] rows of a matrix with `stride` columns to a vector
+fn axpy_rows(mults: [f64; ROWS], mat: &[f64], stride: usize, vec: &mut [f64]) {
+    let [first_mult, second_mult, third_mult, fourth_mult] = mults;
+    let add = |val: f64, [first, second, third, fourth]: [f64; ROWS]| {
+        val + first_mult * first + second_mult * second + third_mult * third + fourth_mult * fourth
+    };
+
+    let [first_row, second_row, third_row, fourth_row] = first_rows(mat, stride, vec.len());
+    let (first_chunks, second_chunks) =
+        (first_row.chunks_exact(ROWS), second_row.chunks_exact(ROWS));
+    let (third_chunks, fourth_chunks) =
+        (third_row.chunks_exact(ROWS), fourth_row.chunks_exact(ROWS));
+    let split = vec.len() - vec.len() % ROWS;
+    let (whole, rest) = vec.split_at_mut(split);
+    for ((((vals, first), second), third), fourth) in whole
+        .chunks_exact_mut(ROWS)
+        .zip(first_chunks)
+        .zip(second_chunks)
+        .zip(third_chunks)
+        .zip(fourth_chunks)
+    {
+        for lane in 0..ROWS {
+            vals[lane] = add(
+                vals[lane],
+                [first[lane], second[lane], third[lane], fourth[lane]],
+            );
+        }
+    }
+    for (offset, val) in rest.iter_mut().enumerate() {
+        let col = split + offset;
+        *val = add(
+            *val,
+            [
+                first_row[col],
+                second_row[col],
+                third_row[col],
+                fourth_row[col],
+            ],
+        );
+    }
 }
 
 /// euclidean norm of a vector, even when the squares overflow or underflow
@@ -52,12 +140,60 @@ fn scal(mult: f64, vec: &mut [f64]) {
 
 /// Compute a * b, where a is upper triangular.
 /// The result is written into b.
-fn triangular_multiply(mat: &[f64], vec: &mut [f64]) {
-    let n = vec.len();
-    debug_assert_eq!(mat.len(), n * n);
-    for j in 0..n {
-        axpy(vec[j], &mat[j * n..j * n + j], &mut vec[..j]);
-        vec[j] *= mat[j + j * n];
+/// a is the leading part of a matrix with `stride` rows.
+#[inline]
+fn triangular_multiply(mat: &[f64], stride: usize, vec: &mut [f64]) {
+    if vec.len() < ROWS {
+        triangular_multiply_simple(mat, stride, vec);
+    } else {
+        triangular_multiply_grouped(mat, stride, vec);
+    }
+}
+
+/// [`triangular_multiply`] one row at a time
+#[inline]
+fn triangular_multiply_simple(mat: &[f64], stride: usize, vec: &mut [f64]) {
+    for ind in 0..vec.len() {
+        let row = &mat[ind * stride..][..=ind];
+        let val = vec[ind];
+        for (result, coef) in vec[..ind].iter_mut().zip(row) {
+            *result += val * coef;
+        }
+        vec[ind] = val * row[ind];
+    }
+}
+
+/// [`triangular_multiply`] several rows at a time
+fn triangular_multiply_grouped(mat: &[f64], stride: usize, vec: &mut [f64]) {
+    let split = vec.len() - vec.len() % ROWS;
+    for start in (0..split).step_by(ROWS) {
+        let rows = &mat[start * stride..];
+        let (before, rest) = vec.split_at_mut(start);
+        let block: &mut [f64; ROWS] = rest.first_chunk_mut().expect("the block is whole");
+        let mut vals = *block;
+        if start > 0 {
+            axpy_rows(vals, rows, stride, before);
+        }
+        let corner = first_rows(&rows[start..], stride, ROWS);
+        for row in 0..ROWS {
+            for col in 0..row {
+                vals[col] += vals[row] * corner[row][col];
+            }
+            vals[row] *= corner[row][row];
+        }
+        *block = vals;
+    }
+    let (before, rest) = vec.split_at_mut(split);
+    for ind in 0..rest.len() {
+        let row = &mat[(split + ind) * stride..][..=split + ind];
+        let (row_before, corner) = row.split_at(split);
+        let (multiplied, unmultiplied) = rest.split_at_mut(ind);
+        let val = unmultiplied[0];
+        axpy(val, row_before, before);
+        for (result, coef) in multiplied.iter_mut().zip(corner) {
+            *result += val * coef;
+        }
+        unmultiplied[0] = val * corner[ind];
     }
 }
 
@@ -85,55 +221,83 @@ fn triangular_solve(mat: &[f64], vec: &mut [f64]) {
 
 /// Solve transpose(a) * x = b, where a is upper triangular.
 /// The solution is written into b.
-fn triangular_solve_transpose(mat: &[f64], vec: &mut [f64]) {
-    let n = vec.len();
-    debug_assert_eq!(mat.len(), n * n);
-    for k in 0..n {
-        vec[k] -= dot(&mat[k * n..k * n + k], &vec[..k]);
-        vec[k] /= mat[k + k * n];
+/// a is the leading part of a matrix with `stride` rows.
+#[inline]
+fn triangular_solve_transpose(mat: &[f64], stride: usize, vec: &mut [f64]) {
+    if vec.len() < ROWS {
+        triangular_solve_transpose_simple(mat, stride, vec);
+    } else {
+        triangular_solve_transpose_grouped(mat, stride, vec);
+    }
+}
+
+/// [`triangular_solve_transpose`] one row at a time
+#[inline]
+fn triangular_solve_transpose_simple(mat: &[f64], stride: usize, vec: &mut [f64]) {
+    for ind in 0..vec.len() {
+        let row = &mat[ind * stride..][..=ind];
+        vec[ind] = (vec[ind] - dot_short(&row[..ind], &vec[..ind])) / row[ind];
+    }
+}
+
+/// [`triangular_solve_transpose`] several rows at a time
+fn triangular_solve_transpose_grouped(mat: &[f64], stride: usize, vec: &mut [f64]) {
+    let split = vec.len() - vec.len() % ROWS;
+    for start in (0..split).step_by(ROWS) {
+        let rows = &mat[start * stride..];
+        let (before, rest) = vec.split_at_mut(start);
+        let block: &mut [f64; ROWS] = rest.first_chunk_mut().expect("the block is whole");
+        // storing the values one at a time would stall reading them together for the next block
+        let mut vals = *block;
+        for (row, val) in vals.iter_mut().enumerate() {
+            *val -= dot(&rows[row * stride..][..start], before);
+        }
+        let corner = first_rows(&rows[start..], stride, ROWS);
+        for row in 0..ROWS {
+            for col in 0..row {
+                vals[row] -= vals[col] * corner[row][col];
+            }
+            vals[row] /= corner[row][row];
+        }
+        *block = vals;
+    }
+    let (before, rest) = vec.split_at_mut(split);
+    for ind in 0..rest.len() {
+        let row = &mat[(split + ind) * stride..][..=split + ind];
+        let (row_before, corner) = row.split_at(split);
+        let (solved, unsolved) = rest.split_at_mut(ind);
+        let sum = dot(row_before, before) + dot_short(&corner[..ind], solved);
+        unsolved[0] = (unsolved[0] - sum) / corner[ind];
     }
 }
 
 /// Invert a, where a is upper triangular.
 /// The inverse is written into a.
-fn triangular_invert(mat: &mut [f64]) {
-    let n = usqrt(mat.len());
+fn triangular_invert(mat: &mut [f64], n: usize) {
     debug_assert_eq!(mat.len(), n * n);
     for k in 0..n {
-        mat[k + k * n] = 1.0 / mat[k + k * n];
-        scal(-mat[k + k * n], &mut mat[k * n..k * n + k]);
-
-        let (left, right) = mat.split_at_mut(n + k * n);
-
-        for j in 0..n - k - 1 {
-            axpy(
-                right[k + j * n],
-                &left[k * n..k * n + k],
-                &mut right[j * n..j * n + k],
-            );
-            right[k + j * n] *= left[k + k * n];
-        }
+        let (inverted, rest) = mat.split_at_mut(k * n);
+        let (row, diag) = rest[..=k].split_at_mut(k);
+        triangular_multiply(inverted, n, row);
+        diag[0] = 1.0 / diag[0];
+        scal(-diag[0], row);
     }
 }
 
 /// Find the upper triangular matrix r such that a = transpose(r) * r, where a is positive definite.
 /// The result is written into the upper triangle of a.
 /// Errs if a is not positive definite.
-fn cholesky(mat: &mut [f64]) -> Result<(), Error> {
-    let n = usqrt(mat.len());
+fn cholesky(mat: &mut [f64], n: usize) -> Result<(), Error> {
     debug_assert_eq!(n * n, mat.len());
     for j in 0..n {
-        for k in 0..j {
-            mat[k + j * n] = (mat[k + j * n] - dot(&mat[k * n..k * n + k], &mat[j * n..j * n + k]))
-                / mat[k + k * n];
-        }
-
-        let s = mat[j + j * n] - dot(&mat[j * n..j * n + j], &mat[j * n..j * n + j]);
+        let (factored, rest) = mat.split_at_mut(j * n);
+        let (row, diag) = rest[..=j].split_at_mut(j);
+        triangular_solve_transpose(factored, n, row);
+        let s = diag[0] - dot(row, row);
         if s <= 0.0 {
             return Err(Error::NotPositiveDefinite);
         }
-
-        mat[j + j * n] = s.sqrt();
+        diag[0] = s.sqrt();
     }
 
     Ok(())
@@ -216,7 +380,7 @@ fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64], noise: &mut [f64]) {
 /// Note that rmat is an r by r upper triangular matrix stored as packed columns.
 /// So the input size is r*(r+1)/2 and the output size is (r-1)*r/2.
 fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64], noise: &mut [f64]) {
-    let n = usqrt(qmat.len());
+    let n = noise.len();
     debug_assert_eq!(qmat.len(), n * n);
     debug_assert!(r * (r + 1) / 2 <= rmat.len());
 
@@ -309,7 +473,7 @@ fn recompute(
     let n = cvec.len();
     let (fixed, free) = coords.split_at_mut(iact.len());
     for (coord, &act) in fixed.iter_mut().zip(iact) {
-        *coord = -bvec[act];
+        *coord = bvec[act];
     }
     packed_solve_transpose(rmat, fixed);
 
@@ -321,7 +485,7 @@ fn recompute(
         .zip(noise)
         .zip(uv.iter_mut())
     {
-        *uvi = coord + dot(grow, cvec);
+        *uvi = -coord - dot(grow, cvec);
         sol_scale += coord.abs() * row_noise.sqrt();
         axpy(coord, grow, sol);
     }
@@ -393,6 +557,25 @@ pub struct Solution {
     pub iter: usize,
 }
 
+/// find the constraint farthest from holding, or `bvec.len()` if all hold up to rounding errors
+fn most_violated(lhs: &[f64], bvec: &[f64], norms: &[f64], meq: usize, sol_scale: f64) -> usize {
+    let mut worst = bvec.len();
+    let mut max_violation = 0.0;
+    for (ind, ((left, right), size)) in lhs.iter().zip(bvec).zip(norms).enumerate() {
+        let excess = left - right;
+        let violation = if ind < meq { excess.abs() } else { excess };
+        // most constraints fail the first test, which is the quicker one. The second is relative to
+        // the terms of the left side, so it works at any scale.
+        if violation > max_violation * size
+            && violation > ROUNDING_TOL * (right.abs() + size * sol_scale)
+        {
+            worst = ind;
+            max_violation = violation / size;
+        }
+    }
+    worst
+}
+
 /// Solve a strictly convex quadratic program.
 ///
 /// The program takes the form of:
@@ -462,33 +645,32 @@ pub fn solve_qp(
     }
 
     // NOTE we allocate all the work space in one go to remove unnecessary applications
-    let mut work = vec![0.0; n + n + n + r + r * (r + 1) / 2 + q + q];
+    let mut work = vec![0.0; n + n + n + r + r + r * (r + 1) / 2 + q + q];
     let (dv, rest) = work.split_at_mut(n);
     let (zv, rest) = rest.split_at_mut(n);
     let (noise, rest) = rest.split_at_mut(n);
     let (rv_mem, rest) = rest.split_at_mut(r);
+    let (uv, rest) = rest.split_at_mut(r);
     let (rmat, rest) = rest.split_at_mut(r * (r + 1) / 2);
     let (sv, nbv) = rest.split_at_mut(q);
 
     let mut iact: Vec<usize> = Vec::with_capacity(r);
-    let mut uv: Vec<f64> = Vec::with_capacity(r);
 
-    let mut sol = cvec.to_owned();
-    scal(-1.0, &mut sol);
+    let mut sol: Vec<f64> = cvec.iter().map(|val| -val).collect();
     if factorized {
         // G is already L^-T
         triangular_multiply_transpose(qmat, &mut sol);
         // now sol contains L^-1 a
-        triangular_multiply(qmat, &mut sol);
+        triangular_multiply(qmat, n, &mut sol);
         // now sol contains L^-T L^-1 a = G^-1 a
     } else {
-        cholesky(qmat)?;
+        cholesky(qmat, n)?;
         // now the upper triangle of G contains L^T
-        triangular_solve_transpose(qmat, &mut sol);
+        triangular_solve_transpose(qmat, n, &mut sol);
         // now sol contains L^-1 a
         triangular_solve(qmat, &mut sol);
         // now sol contains L^-T L^-1 a = G^-1 a
-        triangular_invert(qmat);
+        triangular_invert(qmat, n);
         // now G contains L^-T
     }
 
@@ -508,7 +690,6 @@ pub fn solve_qp(
         *nbvi = norm(arow);
     }
 
-    let mut iadd;
     let mut iter = 0_usize;
     // peaks of `obj` and the norm of `sol` since the last recompute, whose rounding errors persist
     let mut sol_scale = 0.0_f64;
@@ -519,50 +700,38 @@ pub fn solve_qp(
     // constraints that follow from the active ones, so any violation is rounding error
     let mut implied: Vec<usize> = Vec::new();
 
-    'solve: while {
-        // NOTE Here we store the slack variables so that we can efficiently zero out active
+    'solve: loop {
+        // NOTE Here we store the left sides so that we can efficiently zero out active
         // constraints incase of numerical imprecision. To avoid this memoty we'd have to either
         // hash the indices (still extra  or suffer quadratic running time.
 
-        // Calculate the slack variables C^T xv - bv and store the result in sv.
-        for ((arow, bvi), svi) in amat.chunks_exact(n).zip(bvec).zip(sv.iter_mut()) {
-            *svi = bvi - dot(&sol, arow);
-        }
+        // calculate the left sides C^T xv and store the result in sv
+        dot_each(amat, &sol, sv);
 
-        // force the slack variables to zero for constraints in the active set, or implied by it,
-        // as a safeguard against rounding errors.
+        // force constraints in the active set, or implied by it, to hold exactly as a safeguard
+        // against rounding errors.
         for &ind in iact.iter().chain(&implied) {
-            sv[ind] = 0.0;
+            sv[ind] = bvec[ind];
         }
 
         // Choose a violated constraint to add to the active set.
         // We choose the constraint with the largest violation.
-        // The index of the constraint to add is stored in iadd.
-        // The tolerance is relative to the terms of the slack, so it holds at any scale.
         let sol_norm = norm(&sol);
         sol_scale = sol_scale.max(sol_norm);
         obj_scale = obj_scale.max(obj.abs());
-        iadd = q;
-        let mut max_violation = 0.0;
-        for (i, ((svi, nbvi), bvi)) in sv.iter().zip(nbv.iter()).zip(bvec).enumerate() {
-            let violation = if i < meq { svi.abs() } else { -svi };
-            if violation > ROUNDING_TOL * (bvi.abs() + nbvi * sol_scale)
-                && violation / nbvi > max_violation
-            {
-                iadd = i;
-                max_violation = violation / nbvi;
-            }
-        }
+        let iadd = most_violated(sv, bvec, nbv, meq, sol_scale);
 
         // when the largest `sol` was much larger than this one, recompute this one to check it to
         // its own rounding errors. Limiting how often ensures termination: after the last time, the
         // tolerance only grows, so each step corrects a real violation and raises the objective.
-        if iadd == q
-            && recomputes < q
-            && (sol_scale > STALE_RATIO * sol_norm.max(sol_floor)
-                || obj_scale > STALE_RATIO * obj.abs()
-                || obj.is_nan())
-        {
+        let is_stale = sol_scale > STALE_RATIO * sol_norm.max(sol_floor)
+            || obj_scale > STALE_RATIO * obj.abs()
+            || obj.is_nan();
+        if iadd == q && !(is_stale && recomputes < q) {
+            break;
+        }
+
+        if iadd == q {
             recomputes += 1;
             (obj, sol_floor) = recompute(
                 qmat,
@@ -573,7 +742,7 @@ pub fn solve_qp(
                 (meq, &iact),
                 dv,
                 &mut sol,
-                &mut uv,
+                &mut uv[..iact.len()],
             );
             sol_scale = sol_floor;
             obj_scale = 0.0;
@@ -581,11 +750,8 @@ pub fn solve_qp(
             continue 'solve;
         }
 
-        // not all constraints are satisfied, so we need to continue
-        iadd != q
-    } {
         let aadd = &amat[iadd * n..(iadd + 1) * n];
-        let mut slack = sv[iadd];
+        let mut slack = bvec[iadd] - sv[iadd];
         let mut u = 0.0;
         let reverse_step = slack > 0.0;
 
@@ -594,15 +760,11 @@ pub fn solve_qp(
         while {
             // Set dv = J^T n, where n is the column of C corresponding to the constraint
             // that we are adding to the active set.
-            for (dvi, grow) in dv.iter_mut().zip(qmat.chunks_exact(n)) {
-                *dvi = -dot(grow, aadd);
-            }
+            dot_each(qmat, aadd, dv);
 
-            // Set zv = J_2 d_2. This is the step direction for the primal variable xv.
+            // set zv = J_2 d_2, (the negative of) the step direction for the primal variable xv
             zv.fill(0.0);
-            for (grow, dvi) in qmat.chunks_exact(n).zip(dv.iter()).skip(iact.len()) {
-                axpy(*dvi, grow, zv);
-            }
+            add_rows(&dv[iact.len()..], &qmat[iact.len() * n..], zv);
 
             // Set rv = R^-1 d_1. This is (the negative of) the step direction for the dual variable uv.
             let rv = &mut rv_mem[..iact.len()];
@@ -631,16 +793,17 @@ pub fn solve_qp(
             // The step is zero when the constraint depends on the active ones: d_2 is negligible
             // next to d and within the rounding errors of J_2. Without a J_2 it always does, which
             // these comparisons miss if they overflow.
-            let free = dot(&dv[iact.len()..], &dv[iact.len()..]);
+            let (fixed_dv, free_dv) = dv.split_at(iact.len());
+            let free = dot(free_dv, free_dv);
             let (ztn, t2) = if iact.len() == n
-                || (free <= f64::EPSILON * dot(dv, dv)
+                || (free <= f64::EPSILON * (free + dot(fixed_dv, fixed_dv))
                     && free
                         <= (ROUNDING_TOL * nbv[iadd]).powi(2)
                             * noise[iact.len()..].iter().sum::<f64>())
             {
                 (0.0, f64::INFINITY)
             } else {
-                let temp_ztn = -dot(zv, aadd);
+                let temp_ztn = dot(zv, aadd);
                 (temp_ztn, slack.abs() / temp_ztn)
             };
             // a multiple this small is rounding error, and dropping its constraint would not help
@@ -694,12 +857,12 @@ pub fn solve_qp(
             // without the check and doesn't run any slower
 
             // Update primal variable
-            axpy(step, zv, &mut sol);
+            axpy(-step, zv, &mut sol);
             // Update objective value
             obj += step * ztn * (step / 2.0 + u);
 
             // Update dual variable
-            axpy(-step, rv, &mut uv);
+            axpy(-step, rv, &mut uv[..iact.len()]);
             u += step;
 
             partial_step
@@ -708,7 +871,7 @@ pub fn solve_qp(
             qr_delete(iact.len(), idel + 1, qmat, rmat, noise);
             dropped = true;
             // NOTE for some reason swap_remove doesn't perform better
-            uv.remove(idel);
+            uv.copy_within(idel + 1..iact.len(), idel);
             iact.remove(idel);
 
             // NOTE we only need to execute this if t2 < inf but executing it doesn't actually take
@@ -722,7 +885,7 @@ pub fn solve_qp(
         // Add constraint iadd to the active set.
         iter += 1;
         implied.clear();
-        uv.push(u);
+        uv[iact.len()] = u;
         iact.push(iadd);
         qr_insert(iact.len(), dv, qmat, noise);
         let start = iact.len() * (iact.len() - 1) / 2;
@@ -731,7 +894,7 @@ pub fn solve_qp(
 
     // copy into lagrangian
     let mut lagr = vec![0.0; q];
-    for (act, uvi) in iact.iter().copied().zip(uv) {
+    for (act, &mut uvi) in iact.iter().copied().zip(uv) {
         // rounding can leave an inequality multiplier slightly negative
         lagr[act] = if act < meq { uvi } else { uvi.max(0.0) };
     }
@@ -755,7 +918,9 @@ pub fn solve_qp(
     clippy::implicit_clone
 )]
 mod tests {
-    use super::{Error, Solution, axpy, dot, norm, qr_delete, solve_qp, triangular_invert};
+    use super::{
+        Error, Solution, axpy, cholesky, dot, norm, qr_delete, solve_qp, triangular_invert,
+    };
     use approx::assert_relative_eq;
 
     #[test]
@@ -1040,7 +1205,7 @@ mod tests {
         ];
         let mut chol = q;
         let res = solve_qp(&mut q, &c, &a, &b, 1, true).unwrap();
-        triangular_invert(&mut chol);
+        triangular_invert(&mut chol, 7);
         let qmat: Vec<f64> = chol
             .chunks_exact(7)
             .flat_map(|left| chol.chunks_exact(7).map(|right| dot(left, right)))
@@ -1607,6 +1772,46 @@ mod tests {
         ];
         let b = [-2., 0., 2.4, 0.5, 0., -1.4, -1.8, 3., 6.];
         check(&q, &c, &a, &b, 5, &[0., 0., 0., 2., 0.6, 1.]);
+    }
+
+    /// make the `n` by `n` matrix with `value(row, col)` for elements
+    fn matrix(n: usize, value: impl Fn(usize, usize) -> f64) -> Vec<f64> {
+        (0..n * n).map(|ind| value(ind / n, ind % n)).collect()
+    }
+
+    // the sizes cover every number of rows left over from working on several at once
+    #[test]
+    fn inverse_factor_is_accurate_at_every_size() {
+        for n in 1..=20 {
+            let q = matrix(n, |row, col| {
+                f64::from(u8::from(row == col)) + 1. / (1 + row + col) as f64
+            });
+            let mut inverse = q.clone();
+            cholesky(&mut inverse, n).unwrap();
+            triangular_invert(&mut inverse, n);
+            // the rows J have J Q J' = I
+            let below = |row: usize| &inverse[row * n..=row * n + row];
+            let mut product = matrix(n, |_, _| 0.);
+            for (ind, val) in product.iter_mut().enumerate() {
+                let (left, right) = (below(ind / n), below(ind % n));
+                *val = left
+                    .iter()
+                    .zip(q.chunks_exact(n))
+                    .map(|(coef, row)| coef * dot(&row[..right.len()], right))
+                    .sum();
+            }
+            assert_slices_eq(
+                &product,
+                &matrix(n, |row, col| f64::from(u8::from(row == col))),
+            );
+
+            // so x = -J' J c has Q x + c = 0
+            let c: Vec<f64> = (0..n).map(|ind| ind as f64 - 3.).collect();
+            for (mut input, factorized) in [(q.clone(), false), (inverse.clone(), true)] {
+                let res = solve_qp(&mut input, &c, &[], &[], 0, factorized).unwrap();
+                verify_stationarity(&res, &q, &c, &[], 0);
+            }
+        }
     }
 
     #[test]
