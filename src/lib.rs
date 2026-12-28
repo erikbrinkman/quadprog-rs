@@ -332,43 +332,55 @@ fn rotate_rows(
     *left_noise = temp;
 }
 
-/// Apply orthogonal transformations to `vec` to bring the components beyond the rth to zero.
-/// Apply the same orthogonal transformations to the columns of `mat`.
+/// reflect the rows of `mat` so that only the first has a nonzero product with a constraint
 ///
-/// `noise` is updated as in [`rotate_rows`].
-///
-/// Note: the trailing elements of `vec` are not actually zeroed out
-fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64], noise: &mut [f64]) {
-    let n = vec.len();
-    debug_assert_eq!(mat.len(), n * n);
-    debug_assert!(r <= n);
-    for i in (r..n).rev() {
-        // On this iteration, reduce a[i] to zero.
-        if vec[i] == 0.0 {
-            continue;
+/// takes the products in `dv` and the sum of the rows times them in `zv`, and overwrites both.
+/// returns the new product of the first row, and updates `noise` as in [`rotate_rows`].
+fn qr_insert(dv: &mut [f64], zv: &mut [f64], mat: &mut [f64], noise: &mut [f64]) -> f64 {
+    let n = zv.len();
+    // starting from the largest value keeps the rounding errors of large rows out of small ones
+    let mut pivot = 0;
+    for (ind, val) in dv.iter().enumerate().skip(1) {
+        if val.abs() > dv[pivot].abs() {
+            pivot = ind;
         }
-
-        let (left, right) = left_right_slices(mat, i * n, n);
-        if vec[i - 1] == 0.0 {
-            // Simply swap
-            vec[i - 1] = vec[i];
-            left.swap_with_slice(right);
-            noise.swap(i - 1, i);
-        } else {
-            // Compute a Givens rotation.
-            let h = vec[i - 1].hypot(vec[i]).copysign(vec[i - 1]);
-            let gc = vec[i - 1] / h;
-            let gs = vec[i] / h;
-            vec[i - 1] = h;
-
-            let (left_noise, right_noise) = noise.split_at_mut(i);
-            rotate_rows(
-                gc,
-                gs,
-                (left, right),
-                (&mut left_noise[i - 1], &mut right_noise[0]),
-            );
+    }
+    let (top, rest) = mat.split_at_mut(n);
+    if pivot > 0 {
+        top.swap_with_slice(&mut rest[(pivot - 1) * n..pivot * n]);
+        dv.swap(0, pivot);
+        noise.swap(0, pivot);
+    }
+    if dv[1..].iter().all(|&val| val == 0.0) {
+        dv[0]
+    } else {
+        let size = norm(dv).copysign(-dv[0]);
+        let gap = size - dv[0];
+        let total: f64 = dv
+            .iter()
+            .zip(noise.iter())
+            .map(|(val, row_noise)| (val / size).powi(2) * row_noise)
+            .sum();
+        // the top row becomes the scaled sum, and the others lose multiples of how much it changed
+        for (new, old) in zv.iter_mut().zip(top) {
+            let reflected = *new / size;
+            *new = reflected - *old;
+            *old = reflected;
         }
+        let (top_noise, rest_noise) = noise.split_at_mut(1);
+        let subtracted = total + (1.0 - 2.0 * dv[0] / size) * top_noise[0];
+        for ((&val, row_noise), row) in dv[1..].iter().zip(rest_noise).zip(rest.chunks_exact_mut(n))
+        {
+            // sparse constraints have many zeros
+            if val != 0.0 {
+                let mult = val / gap;
+                axpy(-mult, zv, row);
+                *row_noise =
+                    (1.0 - 2.0 * mult * val / size) * *row_noise + mult * mult * subtracted;
+            }
+        }
+        top_noise[0] = total;
+        size
     }
 }
 
@@ -907,9 +919,15 @@ pub fn solve_qp(
         implied.clear();
         uv[iact.len()] = u;
         iact.push(iadd);
-        qr_insert(iact.len(), dv, qmat, noise);
-        let start = iact.len() * (iact.len() - 1) / 2;
-        rmat[start..start + iact.len()].clone_from_slice(&dv[..iact.len()]);
+        let last = iact.len() - 1;
+        dv[last] = qr_insert(
+            &mut dv[last..],
+            zv,
+            &mut qmat[last * n..],
+            &mut noise[last..],
+        );
+        let start = last * (last + 1) / 2;
+        rmat[start..=start + last].clone_from_slice(&dv[..=last]);
     }
 
     // copy into lagrangian
@@ -939,7 +957,8 @@ pub fn solve_qp(
 )]
 mod tests {
     use super::{
-        Error, Solution, axpy, cholesky, dot, norm, qr_delete, solve_qp, triangular_invert,
+        Error, Solution, add_rows, axpy, cholesky, dot, dot_each, norm, qr_delete, qr_insert,
+        solve_qp, triangular_invert,
     };
     use approx::assert_relative_eq;
 
@@ -1831,6 +1850,35 @@ mod tests {
                 let res = solve_qp(&mut input, &c, &[], &[], 0, factorized).unwrap();
                 verify_stationarity(&res, &q, &c, &[], 0);
             }
+        }
+    }
+
+    #[test]
+    fn qr_insert_maps_the_constraint_to_the_first_row() {
+        for n in 1..=9 {
+            let mut mat = matrix(n, |row, col| {
+                f64::from(u8::from(row == col)) + (row * col % 5) as f64 / 10.
+            });
+            let old = mat.clone();
+            let constraint: Vec<f64> = (0..n).map(|ind| (ind * ind % 4) as f64 - 1.).collect();
+            let mut dv = vec![0.; n];
+            dot_each(&mat, &constraint, &mut dv);
+            let mut zv = vec![0.; n];
+            add_rows(&dv, &mat, &mut zv);
+
+            let size = qr_insert(&mut dv, &mut zv, &mut mat, &mut vec![1.; n]);
+            let mut mapped = vec![0.; n];
+            dot_each(&mat, &constraint, &mut mapped);
+            let mut expected = vec![0.; n];
+            expected[0] = size;
+            assert_slices_eq(&mapped, &expected);
+            // an orthogonal transformation keeps the products of the columns
+            let products = |mat: &[f64]| {
+                matrix(n, |left, right| {
+                    mat.chunks_exact(n).map(|row| row[left] * row[right]).sum()
+                })
+            };
+            assert_slices_eq(&products(&mat), &products(&old));
         }
     }
 
