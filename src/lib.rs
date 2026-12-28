@@ -384,6 +384,8 @@ pub struct Solution {
     /// The primal solution vector.
     pub sol: Vec<f64>,
     /// The Lagrange multiplier for each constraint, in the order they appear in `amat`.
+    ///
+    /// They satisfy `Q x + c + A' lagr = 0`, and only those of equalities can be negative.
     pub lagr: Vec<f64>,
     /// The indices of the active constraints at the optimum.
     pub iact: Vec<usize>,
@@ -726,7 +728,8 @@ pub fn solve_qp(
     // copy into lagrangian
     let mut lagr = vec![0.0; q];
     for (act, uvi) in iact.iter().copied().zip(uv) {
-        lagr[act] = uvi.abs();
+        // rounding can leave an inequality multiplier slightly negative
+        lagr[act] = if act < meq { uvi } else { uvi.max(0.0) };
     }
 
     Ok(Solution {
@@ -748,7 +751,7 @@ pub fn solve_qp(
     clippy::implicit_clone
 )]
 mod tests {
-    use super::{Error, Solution, norm, qr_delete, solve_qp};
+    use super::{Error, Solution, axpy, dot, norm, qr_delete, solve_qp, triangular_invert};
     use approx::assert_relative_eq;
 
     #[test]
@@ -785,9 +788,29 @@ mod tests {
         assert_eq!(res.iter, iter);
     }
 
+    /// check that `Q x + c + A' lagr = 0`, and that inequality multipliers are nonnegative
+    fn verify_stationarity(res: &Solution, qmat: &[f64], cvec: &[f64], amat: &[f64], meq: usize) {
+        let n = cvec.len();
+        let mut residual = cvec.to_owned();
+        let mut scale: Vec<f64> = cvec.iter().map(|val| val.abs()).collect();
+        // Q is symmetric, so its rows are also its columns
+        let rows = qmat.chunks_exact(n).chain(amat.chunks_exact(n));
+        for (row, &mult) in rows.zip(res.sol.iter().chain(&res.lagr)) {
+            axpy(mult, row, &mut residual);
+            let magnitudes: Vec<f64> = row.iter().map(|val| val.abs()).collect();
+            axpy(mult.abs(), &magnitudes, &mut scale);
+        }
+        let tol = 1e-12 * scale.into_iter().fold(0.0, f64::max);
+        assert!(
+            residual.iter().all(|val| val.abs() <= tol),
+            "residual {residual:?} exceeds {tol}"
+        );
+        assert!(res.lagr[meq..].iter().all(|&val| val >= 0.0));
+    }
+
     #[test]
     fn it_works_on_one() {
-        let mut q = [
+        let q = [
             1., 0., 0., //
             0., 1., 0., //
             0., 0., 1., //
@@ -799,7 +822,8 @@ mod tests {
             0., 2., -1., //
         ];
         let b = [8., -2., 0.];
-        let res = solve_qp(&mut q, &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
             -2.38095238095238,
@@ -812,7 +836,7 @@ mod tests {
 
     #[test]
     fn it_works_on_two() {
-        let mut q = [
+        let q = [
             0.0004523032,
             0.000509733,
             0.0005724848,
@@ -892,7 +916,8 @@ mod tests {
         let b = [
             1., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
         ];
-        let res = solve_qp(&mut q, &c, &a, &b, 1, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 1);
         verify_solution(
             &res,
             -2.88432729012647e-6,
@@ -906,7 +931,7 @@ mod tests {
                 0.00944415372176443,
             ],
             vec![
-                4.95410837845179e-5,
+                -4.95410837845179e-5,
                 0.,
                 5.3902979003092e-5,
                 3.07049499047245e-5,
@@ -1009,7 +1034,14 @@ mod tests {
         let b = [
             1., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
         ];
+        let mut chol = q;
         let res = solve_qp(&mut q, &c, &a, &b, 1, true).unwrap();
+        triangular_invert(&mut chol);
+        let qmat: Vec<f64> = chol
+            .chunks_exact(7)
+            .flat_map(|left| chol.chunks_exact(7).map(|right| dot(left, right)))
+            .collect();
+        verify_stationarity(&res, &qmat, &c, &a, 1);
         verify_solution(
             &res,
             -2.88432729012647e-6,
@@ -1023,7 +1055,7 @@ mod tests {
                 0.00944415372176443,
             ],
             vec![
-                4.95410837845179e-5,
+                -4.95410837845179e-5,
                 0.,
                 5.3902979003092e-5,
                 3.07049499047245e-5,
@@ -1046,7 +1078,7 @@ mod tests {
 
     #[test]
     fn it_works_on_three() {
-        let mut q = [
+        let q = [
             2., 0., 0., 0., 0., 0., //
             0., 2., 0., 0., 0., 0., //
             0., 0., 2., 0., 0., 0., //
@@ -1076,7 +1108,8 @@ mod tests {
             -3.999, 4.001, -4.999, 5.001, -0.999, 1.001, 7.001, 1.001, 2.001, 0.001, 0.001, 0.001,
             0.001, 0.001, 0.001,
         ];
-        let res = solve_qp(&mut q, &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
             167.630019,
@@ -1091,13 +1124,14 @@ mod tests {
 
     #[test]
     fn it_works_on_four_unconstrained() {
-        let mut q = [
+        let q = [
             13., 18., -6., //
             18., 27., -9., //
             -6., -9., 4., //
         ];
         let c = [4., 0., 100.];
-        let res = solve_qp(&mut q, &c, &[], &[], 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &[], &[], 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &[], 0);
         verify_solution(
             &res,
             -5008.,
@@ -1110,7 +1144,7 @@ mod tests {
 
     #[test]
     fn it_works_on_four() {
-        let mut q = [
+        let q = [
             13., 18., -6., //
             18., 27., -9., //
             -6., -9., 4., //
@@ -1118,13 +1152,14 @@ mod tests {
         let c = [4., 0., 100.];
         let a = [0., 0., 1.];
         let b = [25.];
-        let res = solve_qp(&mut q, &c, &a, &b, 1, false).unwrap();
-        verify_solution(&res, 2804.5, vec![-4., 11., 25.], vec![125.], vec![0], 1);
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 1);
+        verify_solution(&res, 2804.5, vec![-4., 11., 25.], vec![-125.], vec![0], 1);
     }
 
     #[test]
     fn it_works_on_five() {
-        let mut q = [
+        let q = [
             2., 0., 0., 0., 0., 0., //
             0., 2., 0., 0., 0., 0., //
             0., 0., 2., 0., 0., 0., //
@@ -1148,13 +1183,14 @@ mod tests {
             0., 0., 0., 0., 0., -1., //
         ];
         let b = [4., 5., 1., 7.001, 1.001, 2.001, 0., 0., 0., 0., 0., 0.];
-        let res = solve_qp(&mut q, &c, &a, &b, 3, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 3, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 3);
         verify_solution(
             &res,
             167.72550375,
             vec![4., 3.001, 0.74875, 1.25025, 0.24925, 0.75075],
             vec![
-                33.4955, 31.4975, 30.4985, 15.4955, 0., 8.997, 0., 0., 0., 0., 0., 0.,
+                -33.4955, -31.4975, -30.4985, 15.4955, 0., 8.997, 0., 0., 0., 0., 0., 0.,
             ],
             vec![0, 1, 2, 3, 5],
             7,
@@ -1163,7 +1199,7 @@ mod tests {
 
     #[test]
     fn it_works_on_six() {
-        let mut q = [
+        let q = [
             1., 0., 0., 0., 0., //
             0., 1., 0., 0., 0., //
             0., 0., 1., 0., 0., //
@@ -1184,7 +1220,8 @@ mod tests {
             0., 0., 0., 0., 1., //
         ];
         let b = [1., 1., 1., 1., 1., 1., 1., 1., 1., 1.];
-        let res = solve_qp(&mut q, &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
             -6.145,
@@ -1197,7 +1234,7 @@ mod tests {
 
     #[test]
     fn it_works_on_seven() {
-        let mut q = [
+        let q = [
             1., 0., 0., 0., 0., //
             0., 1., 0., 0., 0., //
             0., 0., 1., 0., 0., //
@@ -1217,12 +1254,13 @@ mod tests {
             -9.72, -8.67, 0., 0., 0., //
         ];
         let b = [1.02, 0.03, 0.081];
-        let res = solve_qp(&mut q, &c, &a, &b, 3, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 3, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 3);
         verify_solution(
             &res,
             0.0393038880729888,
             vec![0.07313507, -0.09133482, -0.08677699, 0.03638213, 0.03638213],
-            vec![0.0440876, 0.01961271, 0.08465554],
+            vec![-0.0440876, 0.01961271, -0.08465554],
             vec![0, 1, 2],
             3,
         );
@@ -1251,7 +1289,8 @@ mod tests {
         let mut b = vec![-1.0; n + 1];
         b[n] = -1.01;
 
-        let res = solve_qp(&mut q, &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 0);
         assert!(res.obj > m as f64);
         assert_eq!(res.iact.len(), m + 1);
         assert_eq!(res.iter, n + 1);
@@ -1259,7 +1298,7 @@ mod tests {
 
     #[test]
     fn it_works_for_barbiggs() {
-        let mut q = [
+        let q = [
             0.00005, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., //
             0., 0.00005, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., //
             0., 0., 0.000075, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., //
@@ -1346,7 +1385,8 @@ mod tests {
             0., 0., 0., 0., 21., 57., 16., 90., 120., 60., 90., 120., 60., 90., 120., 60., 90.,
             120., 60.,
         ];
-        let res = solve_qp(&mut q, &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
             663.2301125,
@@ -1399,8 +1439,9 @@ mod tests {
     #[test]
     fn it_works_at_any_scale_of_q() {
         for scale in [1e-12, 1e-6, 1., 1e6, 1e12] {
-            let mut q = [scale, 0., 0., scale];
-            let res = solve_qp(&mut q, &[0., 0.], &[-1., 0.], &[-1.], 0, false).unwrap();
+            let q = [scale, 0., 0., scale];
+            let res = solve_qp(&mut q.clone(), &[0., 0.], &[-1., 0.], &[-1.], 0, false).unwrap();
+            verify_stationarity(&res, &q, &[0., 0.], &[-1., 0.], 0);
             assert_slices_eq(&res.sol, &[1., 0.]);
             assert!(approx::relative_eq!(res.obj, scale / 2., epsilon = 0.0));
             assert_eq!(res.iact, [0]);
@@ -1418,12 +1459,15 @@ mod tests {
     fn it_works_with_repeated_constraints() {
         let a = [2., 1., 2., 1.];
         let b = [-1e6 / 3., -1e6 / 3.];
+        let q = [5., 1., 1., 3.];
         for meq in 0..=2 {
-            let res = solve_qp(&mut [5., 1., 1., 3.], &[7., 11.], &a, &b, meq, false).unwrap();
+            let res = solve_qp(&mut q.clone(), &[7., 11.], &a, &b, meq, false).unwrap();
+            verify_stationarity(&res, &q, &[7., 11.], &a, meq);
             let lhs = 2. * res.sol[0] + res.sol[1];
             assert!(approx::relative_eq!(lhs, b[0], max_relative = 1e-12));
         }
         let res = solve_qp(&mut [5.], &[0.], &[2., 2.], &[-1e6, -1e6], 1, false).unwrap();
+        verify_stationarity(&res, &[5.], &[0.], &[2., 2.], 1);
         assert_slices_eq(&res.sol, &[-5e5]);
     }
 
@@ -1440,6 +1484,7 @@ mod tests {
             let q = [curvature, 0., 0., 1.];
             let c = [cost, 0.];
             let res = solve_qp(&mut q.clone(), &c, &a, &b, meq, false).unwrap();
+            verify_stationarity(&res, &q, &c, &a, meq);
             for (&actual, value) in res.sol.iter().zip([1., expected]) {
                 assert_relative_eq!(actual, value, max_relative = 1e-12);
             }
@@ -1496,6 +1541,7 @@ mod tests {
             ([1., 0., 0., 1.], [1., 0., 1., 1e-8], [10., 9.99999999]),
         ] {
             let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 1, false).unwrap();
+            verify_stationarity(&res, &q, &[0., 0.], &a, 1);
             assert_slices_eq(&res.sol, &[10., -1.]);
         }
     }
@@ -1507,6 +1553,7 @@ mod tests {
         let a = [1., 0., 1., 1e-6, 0., 1.];
         let b = [1. / 3., 1. / 3. + 0.7e-6, 0.7];
         let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 2, false).unwrap();
+        verify_stationarity(&res, &q, &[0., 0.], &a, 2);
         assert_slices_eq(&res.sol, &[1. / 3., 0.7]);
 
         for (b, meq) in [([1. / 3., 1. / 3. + 0.7e-6, 0.71], 3), ([1., 1., -1e-3], 2)] {
@@ -1575,18 +1622,46 @@ mod tests {
     // and returns wrong Lagrange multipliers.
     //
     // Problem: minimize 1/2 (x^2 + y^2) subject to x + y = 1, x <= -1.
-    // KKT solution at (-1, 2): lagr = [2, 3].
+    // KKT solution at (-1, 2): lagr = [-2, 3].
     #[test]
     fn it_handles_reverse_step_with_active_inequality() {
-        let mut q = [1., 0., 0., 1.];
+        let q = [1., 0., 0., 1.];
         let c = [0., 0.];
         let a = [
             1., 1., //
             1., 0., //
         ];
         let b = [1., -1.];
-        let res = solve_qp(&mut q, &c, &a, &b, 1, false).unwrap();
-        verify_solution(&res, 2.5, vec![-1., 2.], vec![2., 3.], vec![0, 1], 2);
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 1);
+        verify_solution(&res, 2.5, vec![-1., 2.], vec![-2., 3.], vec![0, 1], 2);
+    }
+
+    // the equalities are approached from opposite sides: Q x = [1, -4, -1] = -A' [-2, 3, 1]
+    #[test]
+    fn it_keeps_the_sign_of_equality_multipliers() {
+        let q = [
+            1., 0., 0., //
+            0., 2., 0., //
+            0., 0., 4., //
+        ];
+        let c = [0., 0., 0.];
+        let a = [
+            1., 0., 1., //
+            0., 1., 1., //
+            1., 1., 0., //
+        ];
+        let b = [0.75, -2.25, -1.];
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 2, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 2);
+        verify_solution(
+            &res,
+            4.625,
+            vec![1., -2., -0.25],
+            vec![-2., 3., 1.],
+            vec![0, 1, 2],
+            3,
+        );
     }
 
     // Regression test for https://github.com/erikbrinkman/quadprog-rs/issues/1.
