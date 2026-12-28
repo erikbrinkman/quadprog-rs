@@ -727,8 +727,10 @@ pub fn solve_qp(
         *nbvi = norm(arow);
     }
 
-    // whether J exists, which a solution that violates no constraints doesn't need
+    // whether J exists, and whether J and R lack the last active constraint, since only a further
+    // step needs them
     let mut has_basis = false;
+    let mut is_behind = false;
     let mut iter = 0_usize;
     // peaks of `obj` and the norm of `sol` since the last recompute, whose rounding errors persist
     let mut sol_scale = 0.0_f64;
@@ -773,6 +775,17 @@ pub fn solve_qp(
         if !has_basis {
             init_basis(qmat, factorized, noise);
             has_basis = true;
+        } else if is_behind {
+            let last = iact.len() - 1;
+            dv[last] = qr_insert(
+                &mut dv[last..],
+                zv,
+                &mut qmat[last * n..],
+                &mut noise[last..],
+            );
+            let start = last * (last + 1) / 2;
+            rmat[start..=start + last].clone_from_slice(&dv[..=last]);
+            is_behind = false;
         }
 
         if iadd == q {
@@ -935,15 +948,7 @@ pub fn solve_qp(
         implied.clear();
         uv[iact.len()] = u;
         iact.push(iadd);
-        let last = iact.len() - 1;
-        dv[last] = qr_insert(
-            &mut dv[last..],
-            zv,
-            &mut qmat[last * n..],
-            &mut noise[last..],
-        );
-        let start = last * (last + 1) / 2;
-        rmat[start..=start + last].clone_from_slice(&dv[..=last]);
+        is_behind = true;
     }
 
     // copy into lagrangian
