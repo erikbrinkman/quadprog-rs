@@ -557,6 +557,19 @@ pub struct Solution {
     pub iter: usize,
 }
 
+/// invert the [`cholesky`] factor unless it already is, clear its other triangle, and set `noise`
+fn init_basis(qmat: &mut [f64], inverted: bool, noise: &mut [f64]) {
+    let n = noise.len();
+    if !inverted {
+        triangular_invert(qmat, n);
+    }
+    for (j, (grow, row_noise)) in qmat.chunks_exact_mut(n).zip(noise).enumerate() {
+        let (filled, empty) = grow.split_at_mut(j + 1);
+        empty.fill(0.0);
+        *row_noise = dot(filled, filled);
+    }
+}
+
 /// find the constraint farthest from holding, or `bvec.len()` if all hold up to rounding errors
 fn most_violated(lhs: &[f64], bvec: &[f64], norms: &[f64], meq: usize, sol_scale: f64) -> usize {
     let mut worst = bvec.len();
@@ -644,18 +657,6 @@ pub fn solve_qp(
         };
     }
 
-    // NOTE we allocate all the work space in one go to remove unnecessary applications
-    let mut work = vec![0.0; n + n + n + r + r + r * (r + 1) / 2 + q + q];
-    let (dv, rest) = work.split_at_mut(n);
-    let (zv, rest) = rest.split_at_mut(n);
-    let (noise, rest) = rest.split_at_mut(n);
-    let (rv_mem, rest) = rest.split_at_mut(r);
-    let (uv, rest) = rest.split_at_mut(r);
-    let (rmat, rest) = rest.split_at_mut(r * (r + 1) / 2);
-    let (sv, nbv) = rest.split_at_mut(q);
-
-    let mut iact: Vec<usize> = Vec::with_capacity(r);
-
     let mut sol: Vec<f64> = cvec.iter().map(|val| -val).collect();
     if factorized {
         // G is already L^-T
@@ -670,19 +671,31 @@ pub fn solve_qp(
         // now sol contains L^-1 a
         triangular_solve(qmat, &mut sol);
         // now sol contains L^-T L^-1 a = G^-1 a
-        triangular_invert(qmat, n);
-        // now G contains L^-T
-    }
-
-    // Set the lower triangle of J to zero.
-    for (j, (grow, row_noise)) in qmat.chunks_exact_mut(n).zip(noise.iter_mut()).enumerate() {
-        let (filled, empty) = grow.split_at_mut(j + 1);
-        empty.fill(0.0);
-        *row_noise = dot(filled, filled);
     }
 
     // Calculate the objective value at the unconstrained minimum.
     let mut obj = dot(cvec, &sol) / 2.0;
+    if q == 0 {
+        return Ok(Solution {
+            obj,
+            sol,
+            lagr: Vec::new(),
+            iact: Vec::new(),
+            iter: 0,
+        });
+    }
+
+    // NOTE we allocate all the work space in one go to remove unnecessary applications
+    let mut work = vec![0.0; n + n + n + r + r + r * (r + 1) / 2 + q + q];
+    let (dv, rest) = work.split_at_mut(n);
+    let (zv, rest) = rest.split_at_mut(n);
+    let (noise, rest) = rest.split_at_mut(n);
+    let (rv_mem, rest) = rest.split_at_mut(r);
+    let (uv, rest) = rest.split_at_mut(r);
+    let (rmat, rest) = rest.split_at_mut(r * (r + 1) / 2);
+    let (sv, nbv) = rest.split_at_mut(q);
+
+    let mut iact: Vec<usize> = Vec::with_capacity(r);
 
     // Calculate the norm of each column of the C matrix.
     // This will be used in our pivoting rule.
@@ -690,6 +703,8 @@ pub fn solve_qp(
         *nbvi = norm(arow);
     }
 
+    // whether J exists, which a solution that violates no constraints doesn't need
+    let mut has_basis = false;
     let mut iter = 0_usize;
     // peaks of `obj` and the norm of `sol` since the last recompute, whose rounding errors persist
     let mut sol_scale = 0.0_f64;
@@ -729,6 +744,11 @@ pub fn solve_qp(
             || obj.is_nan();
         if iadd == q && !(is_stale && recomputes < q) {
             break;
+        }
+
+        if !has_basis {
+            init_basis(qmat, factorized, noise);
+            has_basis = true;
         }
 
         if iadd == q {
