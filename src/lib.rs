@@ -616,6 +616,11 @@ fn most_violated(lhs: &[f64], bvec: &[f64], norms: &[f64], meq: usize, sol_scale
     worst
 }
 
+/// check whether `rows` by `cols` is `len` values, even when the product overflows
+fn is_matrix_size(len: usize, rows: usize, cols: usize) -> bool {
+    rows.checked_mul(cols) == Some(len)
+}
+
 /// Solve a strictly convex quadratic program.
 ///
 /// The program takes the form of:
@@ -665,10 +670,10 @@ pub fn solve_qp(
     let n = cvec.len();
     let q = bvec.len();
     let r = min(n, q);
-    if qmat.len() != n * n {
+    if !is_matrix_size(qmat.len(), n, n) {
         return Err(Error::InvalidQSize);
     }
-    if amat.len() != n * q {
+    if !is_matrix_size(amat.len(), q, n) {
         return Err(Error::InvalidASize);
     }
 
@@ -998,8 +1003,8 @@ pub fn solve_qp(
 )]
 mod tests {
     use super::{
-        Error, Solution, add_rows, axpy, cholesky, dot, dot_each, norm, qr_delete, qr_insert,
-        solve_qp, triangular_invert,
+        Error, Solution, add_rows, axpy, cholesky, dot, dot_each, is_matrix_size, norm, qr_delete,
+        qr_insert, solve_qp, triangular_invert,
     };
     use approx::assert_relative_eq;
 
@@ -1669,6 +1674,15 @@ mod tests {
             err.to_string(),
             "amat was not appropriate size given cvec and bvec"
         );
+    }
+
+    #[test]
+    fn matrix_sizes_that_overflow_do_not_match() {
+        assert!(is_matrix_size(6, 2, 3));
+        assert!(!is_matrix_size(5, 2, 3));
+        // the product wraps to zero
+        let half = 1 << (usize::BITS / 2);
+        assert!(!is_matrix_size(0, half, half));
     }
 
     #[test]
