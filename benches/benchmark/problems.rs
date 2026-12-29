@@ -304,6 +304,7 @@ impl Input {
             black_box(&self.bvec),
             black_box(self.equalities),
             black_box(self.factorized),
+            None,
         ))
     }
 }

@@ -41,7 +41,7 @@ let mut q = [1., 0., 0., 1.];
 let c = [1., 0.];
 let a = [-1., -2.];
 let b = [-1.];
-let sol = solve_qp(&mut q, &c, &a, &b, 0, false).unwrap();
+let sol = solve_qp(&mut q, &c, &a, &b, 0, false, None).unwrap();
 assert_eq!(sol.sol, &[-0.6, 0.8]);
 ```
 
