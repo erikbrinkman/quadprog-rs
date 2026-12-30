@@ -131,6 +131,15 @@ fn left_right_slices<T>(slice: &mut [T], split: usize, len: usize) -> (&mut [T],
     (&mut left[split - len..], &mut right[..len])
 }
 
+/// rotate two rows of an orthogonal factor, given the cosine and sine of the rotation
+fn rotate_rows(cos: f64, sin: f64, left: &mut [f64], right: &mut [f64]) {
+    for (li, ri) in left.iter_mut().zip(right) {
+        let temp = cos * *li + sin * *ri;
+        *ri = sin * *li - cos * *ri;
+        *li = temp;
+    }
+}
+
 /// Apply orthogonal transformations to `vec` to bring the components beyond the rth to zero.
 /// Apply the same orthogonal transformations to the columns of `mat`.
 ///
@@ -155,15 +164,9 @@ fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64]) {
             let h = vec[i - 1].hypot(vec[i]).copysign(vec[i - 1]);
             let gc = vec[i - 1] / h;
             let gs = vec[i] / h;
-            // this saves a fourth multiplication in the inner loop below
-            let nu = vec[i] / (vec[i - 1] + h);
             vec[i - 1] = h;
 
-            for (li, ri) in left.iter_mut().zip(right.iter_mut()) {
-                let temp = gc * *li + gs * *ri;
-                *ri = nu * (*li + temp) - *ri;
-                *li = temp;
-            }
+            rotate_rows(gc, gs, left, right);
         }
     }
 }
@@ -216,15 +219,20 @@ fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64]) {
                 ind += j;
             }
 
-            for (li, ri) in left.iter_mut().zip(right.iter_mut()) {
-                let temp = gc * *li + gs * *ri;
-                *ri = nu * (*li + temp) - *ri;
-                *li = temp;
-            }
+            rotate_rows(gc, gs, left, right);
         }
 
         let (left, right) = left_right_slices(rmat, di, i);
         left.swap_with_slice(right);
+    }
+}
+
+/// solve r * x = b in place, where r is upper triangular, stored as packed columns
+fn packed_solve(rmat: &[f64], vec: &mut [f64]) {
+    for ind in (0..vec.len()).rev() {
+        let start = ind * (ind + 1) / 2;
+        vec[ind] /= rmat[start + ind];
+        axpy(-vec[ind], &rmat[start..start + ind], &mut vec[..ind]);
     }
 }
 
@@ -423,11 +431,7 @@ pub fn solve_qp(
             // Set rv = R^-1 d_1. This is (the negative of) the step direction for the dual variable uv.
             let rv = &mut rv_mem[..iact.len()];
             rv.clone_from_slice(&dv[..iact.len()]);
-            for i in (0..iact.len()).rev() {
-                let start = i * (i + 1) / 2;
-                rv[i] /= rmat[start + i];
-                axpy(-rv[i], &rmat[start..start + i], &mut rv[..i]);
-            }
+            packed_solve(rmat, rv);
 
             // Find the largest step length t1 before dual feasibility is violated.
             // Store in idel the index of the constraint to remove from the active set, if we get
