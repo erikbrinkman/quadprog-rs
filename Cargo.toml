@@ -13,3 +13,15 @@ categories = ["mathematics", "science"]
 
 [dev-dependencies]
 approx = "0.7"
+
+[lib]
+# otherwise `cargo bench` passes the benchmark's options to the unit tests
+bench = false
+
+[[bench]]
+name = "benchmark"
+harness = false
+
+# lets profilers name inlined functions
+[profile.bench]
+debug = true
