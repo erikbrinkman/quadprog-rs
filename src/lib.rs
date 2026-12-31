@@ -548,6 +548,8 @@ pub enum Error {
     NotPositiveDefinite,
     /// The optimization problem was infeasible.
     Infeasible,
+    /// The solver reached its iteration limit before finding the optimum.
+    IterationLimit,
 }
 
 impl std::fmt::Display for Error {
@@ -557,6 +559,7 @@ impl std::fmt::Display for Error {
             Self::InvalidASize => "amat was not appropriate size given cvec and bvec",
             Self::NotPositiveDefinite => "matrix not positive definite",
             Self::Infeasible => "optimization is infeasible",
+            Self::IterationLimit => "reached the iteration limit",
         })
     }
 }
@@ -638,12 +641,18 @@ fn most_violated(lhs: &[f64], bvec: &[f64], norms: &[f64], meq: usize, sol_scale
 /// Note that `Q` is mutable, and is used for part of the computation. If you need to use `Q`
 /// afterward, make a copy first.
 ///
+/// `max_iter` limits how many times a constraint is added to the active set, as counted by
+/// [`Solution::iter`], since rounding errors at extreme magnitudes can make the solver cycle
+/// forever. [`None`] means `1000 + 100 * (cvec.len() + bvec.len())`, far more than any tested
+/// problem needed. `Some(0)` only allows an unconstrained optimum that satisfies the constraints.
+///
 /// # Errors
 ///
 /// Returns [`Error::InvalidQSize`] or [`Error::InvalidASize`] if `qmat` or `amat` have
 /// inconsistent sizes given `cvec` and `bvec`, [`Error::NotPositiveDefinite`] if `Q` is not
-/// positive definite, or [`Error::Infeasible`] if the problem is infeasible.
-#[allow(clippy::too_many_lines)]
+/// positive definite, [`Error::Infeasible`] if the problem is infeasible, or
+/// [`Error::IterationLimit`] if the solver has to add more than `max_iter` constraints.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn solve_qp(
     qmat: &mut [f64],
     cvec: &[f64],
@@ -651,6 +660,7 @@ pub fn solve_qp(
     bvec: &[f64],
     meq: usize,
     factorized: bool,
+    max_iter: Option<usize>,
 ) -> Result<Solution, Error> {
     let n = cvec.len();
     let q = bvec.len();
@@ -731,6 +741,10 @@ pub fn solve_qp(
     // step needs them
     let mut has_basis = false;
     let mut is_behind = false;
+    let max_iter = max_iter.unwrap_or_else(|| {
+        let size = n.saturating_add(q);
+        size.saturating_mul(100).saturating_add(1000)
+    });
     let mut iter = 0_usize;
     // peaks of `obj` and the norm of `sol` since the last recompute, whose rounding errors persist
     let mut sol_scale = 0.0_f64;
@@ -943,6 +957,12 @@ pub fn solve_qp(
             slack = bvec[iadd] - dot(&sol, aadd);
         }
 
+        // every other pass of either loop drops a constraint, adds to `implied` or recomputes, and
+        // those run out unless constraints are added, so this bounds the whole solve.
+        if iter == max_iter {
+            return Err(Error::IterationLimit);
+        }
+
         // Add constraint iadd to the active set.
         iter += 1;
         implied.clear();
@@ -1051,7 +1071,7 @@ mod tests {
             0., 2., -1., //
         ];
         let b = [8., -2., 0.];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
@@ -1145,7 +1165,7 @@ mod tests {
         let b = [
             1., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
         ];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 1);
         verify_solution(
             &res,
@@ -1264,7 +1284,7 @@ mod tests {
             1., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
         ];
         let mut chol = q;
-        let res = solve_qp(&mut q, &c, &a, &b, 1, true).unwrap();
+        let res = solve_qp(&mut q, &c, &a, &b, 1, true, None).unwrap();
         triangular_invert(&mut chol, 7);
         let qmat: Vec<f64> = chol
             .chunks_exact(7)
@@ -1337,7 +1357,7 @@ mod tests {
             -3.999, 4.001, -4.999, 5.001, -0.999, 1.001, 7.001, 1.001, 2.001, 0.001, 0.001, 0.001,
             0.001, 0.001, 0.001,
         ];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
@@ -1359,7 +1379,7 @@ mod tests {
             -6., -9., 4., //
         ];
         let c = [4., 0., 100.];
-        let res = solve_qp(&mut q.clone(), &c, &[], &[], 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &[], &[], 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &[], 0);
         verify_solution(
             &res,
@@ -1381,7 +1401,7 @@ mod tests {
         let c = [4., 0., 100.];
         let a = [0., 0., 1.];
         let b = [25.];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 1);
         verify_solution(&res, 2804.5, vec![-4., 11., 25.], vec![-125.], vec![0], 1);
     }
@@ -1412,7 +1432,7 @@ mod tests {
             0., 0., 0., 0., 0., -1., //
         ];
         let b = [4., 5., 1., 7.001, 1.001, 2.001, 0., 0., 0., 0., 0., 0.];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 3, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 3, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 3);
         verify_solution(
             &res,
@@ -1449,7 +1469,7 @@ mod tests {
             0., 0., 0., 0., 1., //
         ];
         let b = [1., 1., 1., 1., 1., 1., 1., 1., 1., 1.];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
@@ -1483,7 +1503,7 @@ mod tests {
             -9.72, -8.67, 0., 0., 0., //
         ];
         let b = [1.02, 0.03, 0.081];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 3, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 3, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 3);
         verify_solution(
             &res,
@@ -1518,7 +1538,7 @@ mod tests {
         let mut b = vec![-1.0; n + 1];
         b[n] = -1.01;
 
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 0);
         assert!(res.obj > m as f64);
         assert_eq!(res.iact.len(), m + 1);
@@ -1614,7 +1634,7 @@ mod tests {
             0., 0., 0., 0., 21., 57., 16., 90., 120., 60., 90., 120., 60., 90., 120., 60., 90.,
             120., 60.,
         ];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(
             &res,
@@ -1635,14 +1655,15 @@ mod tests {
 
     #[test]
     fn it_errors_for_invalid_q_size() {
-        let err = solve_qp(&mut [1., 0., 0.], &[0., 5.], &[], &[], 0, false).unwrap_err();
+        let err = solve_qp(&mut [1., 0., 0.], &[0., 5.], &[], &[], 0, false, None).unwrap_err();
         assert_eq!(err, Error::InvalidQSize);
         assert_eq!(err.to_string(), "qmat was not appropriate size given cvec");
     }
 
     #[test]
     fn it_errors_for_invalid_c_size() {
-        let err = solve_qp(&mut [1., 0., 0., 1.], &[0., 5.], &[0.], &[], 0, false).unwrap_err();
+        let err =
+            solve_qp(&mut [1., 0., 0., 1.], &[0., 5.], &[0.], &[], 0, false, None).unwrap_err();
         assert_eq!(err, Error::InvalidASize);
         assert_eq!(
             err.to_string(),
@@ -1652,14 +1673,14 @@ mod tests {
 
     #[test]
     fn it_errors_for_non_positive_definite_q() {
-        let err = solve_qp(&mut [-1.], &[0.], &[], &[], 0, false).unwrap_err();
+        let err = solve_qp(&mut [-1.], &[0.], &[], &[], 0, false, None).unwrap_err();
         assert_eq!(err, Error::NotPositiveDefinite);
         assert_eq!(err.to_string(), "matrix not positive definite");
     }
 
     #[test]
     fn it_errors_for_invalid_constraints() {
-        let err = solve_qp(&mut [1.], &[0.], &[-1., 1.], &[-1., -1.], 0, false).unwrap_err();
+        let err = solve_qp(&mut [1.], &[0.], &[-1., 1.], &[-1., -1.], 0, false, None).unwrap_err();
         assert_eq!(err, Error::Infeasible);
         assert_eq!(err.to_string(), "optimization is infeasible");
     }
@@ -1669,7 +1690,16 @@ mod tests {
     fn it_works_at_any_scale_of_q() {
         for scale in [1e-12, 1e-6, 1., 1e6, 1e12] {
             let q = [scale, 0., 0., scale];
-            let res = solve_qp(&mut q.clone(), &[0., 0.], &[-1., 0.], &[-1.], 0, false).unwrap();
+            let res = solve_qp(
+                &mut q.clone(),
+                &[0., 0.],
+                &[-1., 0.],
+                &[-1.],
+                0,
+                false,
+                None,
+            )
+            .unwrap();
             verify_stationarity(&res, &q, &[0., 0.], &[-1., 0.], 0);
             assert_slices_eq(&res.sol, &[1., 0.]);
             assert!(approx::relative_eq!(res.obj, scale / 2., epsilon = 0.0));
@@ -1678,7 +1708,7 @@ mod tests {
             // x + y <= -1 and x + y >= 1
             let mut q = [scale, 0., 0., 3. * scale];
             let a = [1., 1., -1., -1.];
-            let err = solve_qp(&mut q, &[0., 0.], &a, &[-1., -1.], 0, false).unwrap_err();
+            let err = solve_qp(&mut q, &[0., 0.], &a, &[-1., -1.], 0, false, None).unwrap_err();
             assert_eq!(err, Error::Infeasible);
         }
     }
@@ -1690,12 +1720,12 @@ mod tests {
         let b = [-1e6 / 3., -1e6 / 3.];
         let q = [5., 1., 1., 3.];
         for meq in 0..=2 {
-            let res = solve_qp(&mut q.clone(), &[7., 11.], &a, &b, meq, false).unwrap();
+            let res = solve_qp(&mut q.clone(), &[7., 11.], &a, &b, meq, false, None).unwrap();
             verify_stationarity(&res, &q, &[7., 11.], &a, meq);
             let lhs = 2. * res.sol[0] + res.sol[1];
             assert!(approx::relative_eq!(lhs, b[0], max_relative = 1e-12));
         }
-        let res = solve_qp(&mut [5.], &[0.], &[2., 2.], &[-1e6, -1e6], 1, false).unwrap();
+        let res = solve_qp(&mut [5.], &[0.], &[2., 2.], &[-1e6, -1e6], 1, false, None).unwrap();
         verify_stationarity(&res, &[5.], &[0.], &[2., 2.], 1);
         assert_slices_eq(&res.sol, &[-5e5]);
     }
@@ -1712,7 +1742,7 @@ mod tests {
         ] {
             let q = [curvature, 0., 0., 1.];
             let c = [cost, 0.];
-            let res = solve_qp(&mut q.clone(), &c, &a, &b, meq, false).unwrap();
+            let res = solve_qp(&mut q.clone(), &c, &a, &b, meq, false, None).unwrap();
             verify_stationarity(&res, &q, &c, &a, meq);
             for (&actual, value) in res.sol.iter().zip([1., expected]) {
                 assert_relative_eq!(actual, value, max_relative = 1e-12);
@@ -1724,13 +1754,14 @@ mod tests {
         // x <= 1, y >= 0.1 and y <= -0.1
         let a = [1., 0., 0., -1., 0., 1.];
         let b = [1., -0.1, -0.1];
-        let err = solve_qp(&mut [1e-12, 0., 0., 1.], &[-1., 0.], &a, &b, 0, false).unwrap_err();
+        let err =
+            solve_qp(&mut [1e-12, 0., 0., 1.], &[-1., 0.], &a, &b, 0, false, None).unwrap_err();
         assert_eq!(err, Error::Infeasible);
     }
 
     #[test]
     fn it_recomputes_canceled_values() {
-        let res = solve_qp(&mut [1e-8], &[-100.], &[1.], &[0.1], 0, false).unwrap();
+        let res = solve_qp(&mut [1e-8], &[-100.], &[1.], &[0.1], 0, false, None).unwrap();
         assert_relative_eq!(res.sol[0], 0.1, max_relative = 1e-12);
         assert_relative_eq!(res.obj, -10., max_relative = 1e-10);
         assert_relative_eq!(res.lagr[0], 100. - 1e-9, max_relative = 1e-14);
@@ -1738,7 +1769,7 @@ mod tests {
 
     #[test]
     fn it_works_when_squares_overflow() {
-        let res = solve_qp(&mut [1.], &[-1e200], &[1.], &[1.], 0, false).unwrap();
+        let res = solve_qp(&mut [1.], &[-1e200], &[1.], &[1.], 0, false, None).unwrap();
         assert_relative_eq!(res.sol[0], 1., max_relative = 1e-12);
         assert_relative_eq!(res.obj, -1e200, max_relative = 1e-12);
         assert_relative_eq!(res.lagr[0], 1e200, max_relative = 1e-12);
@@ -1757,7 +1788,7 @@ mod tests {
     #[test]
     fn it_errors_for_contradicting_constraints_when_squares_overflow() {
         let (a, b) = ([1e308, 1., -1.], [1., 1.5, -1.5]);
-        let err = solve_qp(&mut [1.8], &[0.5], &a, &b, 3, false).unwrap_err();
+        let err = solve_qp(&mut [1.8], &[0.5], &a, &b, 3, false, None).unwrap_err();
         assert_eq!(err, Error::Infeasible);
     }
 
@@ -1769,7 +1800,7 @@ mod tests {
             ([1e-16, 0., 0., 1.], [1., 0., 1., 1.], [10., 9.]),
             ([1., 0., 0., 1.], [1., 0., 1., 1e-8], [10., 9.99999999]),
         ] {
-            let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 1, false).unwrap();
+            let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 1, false, None).unwrap();
             verify_stationarity(&res, &q, &[0., 0.], &a, 1);
             assert_slices_eq(&res.sol, &[10., -1.]);
         }
@@ -1781,12 +1812,12 @@ mod tests {
         let q = [1., 0., 0., 1.];
         let a = [1., 0., 1., 1e-6, 0., 1.];
         let b = [1. / 3., 1. / 3. + 0.7e-6, 0.7];
-        let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 2, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 2, false, None).unwrap();
         verify_stationarity(&res, &q, &[0., 0.], &a, 2);
         assert_slices_eq(&res.sol, &[1. / 3., 0.7]);
 
         for (b, meq) in [([1. / 3., 1. / 3. + 0.7e-6, 0.71], 3), ([1., 1., -1e-3], 2)] {
-            let err = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, meq, false).unwrap_err();
+            let err = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, meq, false, None).unwrap_err();
             assert_eq!(err, Error::Infeasible);
         }
     }
@@ -1800,7 +1831,7 @@ mod tests {
             for (val, &curvature) in q.iter_mut().step_by(c.len() + 1).zip(diagonal) {
                 *val = curvature;
             }
-            let res = solve_qp(&mut q, c, a, b, meq, false).unwrap();
+            let res = solve_qp(&mut q, c, a, b, meq, false, None).unwrap();
             for (&actual, &value) in res.sol.iter().zip(expected) {
                 assert_relative_eq!(actual, value, epsilon = 1e-9);
             }
@@ -1868,7 +1899,7 @@ mod tests {
             // so x = -J' J c has Q x + c = 0
             let c: Vec<f64> = (0..n).map(|ind| ind as f64 - 3.).collect();
             for (mut input, factorized) in [(q.clone(), false), (inverse.clone(), true)] {
-                let res = solve_qp(&mut input, &c, &[], &[], 0, factorized).unwrap();
+                let res = solve_qp(&mut input, &c, &[], &[], 0, factorized, None).unwrap();
                 verify_stationarity(&res, &q, &c, &[], 0);
             }
         }
@@ -1910,12 +1941,12 @@ mod tests {
         let a = [1., 0., 0., 1.];
         let b = [f64::INFINITY, 1.];
         let mut lower = [2., f64::NAN, 1., 2.];
-        let res = solve_qp(&mut lower, &c, &a, &b, 0, false).unwrap();
+        let res = solve_qp(&mut lower, &c, &a, &b, 0, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 0);
         verify_solution(&res, -11.25, vec![2.5, 1.], vec![0., 1.5], vec![1], 1);
 
         let mut inverse = [1., f64::NAN, 0., 1.];
-        let res = solve_qp(&mut inverse, &c, &a, &b, 0, true).unwrap();
+        let res = solve_qp(&mut inverse, &c, &a, &b, 0, true, None).unwrap();
         assert_slices_eq(&res.sol, &[6., 1.]);
     }
 
@@ -1923,17 +1954,17 @@ mod tests {
     fn it_treats_every_constraint_as_an_equality_for_large_meq() {
         let q = [1., 0., 0., 1.];
         let a = [1., 0., 0., 1.];
-        let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &[1., 2.], 5, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &[1., 2.], 5, false, None).unwrap();
         verify_stationarity(&res, &q, &[0., 0.], &a, 2);
         verify_solution(&res, 2.5, vec![1., 2.], vec![-1., -2.], vec![0, 1], 2);
     }
 
     #[test]
     fn it_works_without_variables() {
-        let res = solve_qp(&mut [], &[], &[], &[0., 1.], 1, false).unwrap();
+        let res = solve_qp(&mut [], &[], &[], &[0., 1.], 1, false, None).unwrap();
         verify_solution(&res, 0., vec![], vec![0., 0.], vec![], 0);
         for b in [[1., 0.], [0., -1.]] {
-            let err = solve_qp(&mut [], &[], &[], &b, 1, false).unwrap_err();
+            let err = solve_qp(&mut [], &[], &[], &b, 1, false, None).unwrap_err();
             assert_eq!(err, Error::Infeasible);
         }
     }
@@ -1955,7 +1986,7 @@ mod tests {
             1., 0., //
         ];
         let b = [1., -1.];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 1, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 1);
         verify_solution(&res, 2.5, vec![-1., 2.], vec![-2., 3.], vec![0, 1], 2);
     }
@@ -1975,7 +2006,7 @@ mod tests {
             1., 1., 0., //
         ];
         let b = [0.75, -2.25, -1.];
-        let res = solve_qp(&mut q.clone(), &c, &a, &b, 2, false).unwrap();
+        let res = solve_qp(&mut q.clone(), &c, &a, &b, 2, false, None).unwrap();
         verify_stationarity(&res, &q, &c, &a, 2);
         verify_solution(
             &res,
@@ -2005,6 +2036,38 @@ mod tests {
         ];
         let bvec = [-1e-18, -1e-18];
 
-        let _ = solve_qp(&mut qmat, &cvec, &amat, &bvec, 0, true).unwrap();
+        let _ = solve_qp(&mut qmat, &cvec, &amat, &bvec, 0, true, None).unwrap();
+    }
+
+    // the squares of the large coefficients overflow
+    #[test]
+    fn it_errors_when_it_cycles() {
+        let a = [-1., 1., -1e160, -1e160];
+        let b = [1., 0., 3., -1e200];
+        let err = solve_qp(&mut [3.], &[4.], &a, &b, 1, true, None).unwrap_err();
+        assert_eq!(err, Error::IterationLimit);
+        assert_eq!(err.to_string(), "reached the iteration limit");
+    }
+
+    #[test]
+    fn it_stops_at_the_iteration_limit() {
+        // x >= 1, y >= 2 and x + y >= 4
+        let a = [-1., 0., 0., -1., -1., -1.];
+        let b = [-1., -2., -4.];
+        let solve = |c: &[f64], max_iter| {
+            solve_qp(&mut [1., 0., 0., 1.], c, &a, &b, 0, false, Some(max_iter))
+        };
+        let needed = solve(&[0., 0.], usize::MAX).unwrap().iter;
+        assert!(needed > 0);
+        let res = solve(&[0., 0.], needed).unwrap();
+        assert_slices_eq(&res.sol, &[2., 2.]);
+        for max_iter in 0..needed {
+            let err = solve(&[0., 0.], max_iter).unwrap_err();
+            assert_eq!(err, Error::IterationLimit);
+        }
+
+        // the unconstrained optimum is feasible
+        let res = solve(&[-3., -3.], 0).unwrap();
+        assert_slices_eq(&res.sol, &[3., 3.]);
     }
 }
