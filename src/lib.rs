@@ -510,6 +510,8 @@ pub fn solve_qp(
     // the part of `sol_scale` that computing `sol` afresh can't remove
     let mut sol_floor = 0.0_f64;
     let mut recomputes = 0_usize;
+    // constraints that follow from the active ones, so any violation is rounding error
+    let mut implied: Vec<usize> = Vec::new();
 
     'solve: while {
         // NOTE Here we store the slack variables so that we can efficiently zero out active
@@ -521,9 +523,9 @@ pub fn solve_qp(
             *svi = bvi - dot(&sol, arow);
         }
 
-        // Force the slack variables to zero for constraints in the active set,
+        // force the slack variables to zero for constraints in the active set, or implied by it,
         // as a safeguard against rounding errors.
-        for ind in iact.iter().copied() {
+        for &ind in iact.iter().chain(&implied) {
             sv[ind] = 0.0;
         }
 
@@ -569,19 +571,19 @@ pub fn solve_qp(
             );
             sol_scale = sol_floor;
             obj_scale = 0.0;
+            implied.clear();
             continue 'solve;
         }
 
         // not all constraints are satisfied, so we need to continue
         iadd != q
     } {
-        iter += 1;
-
         let aadd = &amat[iadd * n..(iadd + 1) * n];
         let mut slack = sv[iadd];
         let mut u = 0.0;
         let reverse_step = slack > 0.0;
 
+        let mut dropped = false;
         let mut idel: usize; // the constraint to remove from the active set
         while {
             // Set dv = J^T n, where n is the column of C corresponding to the constraint
@@ -635,8 +637,42 @@ pub fn solve_qp(
                 let temp_ztn = -dot(zv, aadd);
                 (temp_ztn, slack.abs() / temp_ztn)
             };
+            // a multiple this small is rounding error, and dropping its constraint would not help
+            if t2 == f64::INFINITY
+                && !dropped
+                && idel < iact.len()
+                && rv[idel].abs() * nbv[iact[idel]] <= ROUNDING_TOL * nbv[iadd]
+            {
+                t1 = f64::INFINITY;
+            }
             if t1 == f64::INFINITY && t2 == f64::INFINITY {
-                return Err(Error::Infeasible);
+                // the constraint's left side is the sum of the active ones' times rv, so the right
+                // sides alone tell whether it contradicts them.
+                let mut gap = bvec[iadd];
+                // applying the tolerance to each term first keeps large ones from overflowing
+                let mut gap_tol = ROUNDING_TOL * gap.abs() + ROUNDING_TOL * nbv[iadd] * sol_scale;
+                for (rvi, &act) in rv.iter().zip(&iact) {
+                    gap -= rvi * bvec[act];
+                    gap_tol += ROUNDING_TOL * rvi.abs() * (bvec[act].abs() + nbv[act] * sol_scale);
+                }
+                let violation = if reverse_step { gap } else { -gap };
+                let contradicts = dropped
+                    || violation > gap_tol && {
+                        // rounding errors in rv leave a difference from that sum, which moves the
+                        // gap by up to its size times the solution, or is too large to trust either
+                        zv.clone_from_slice(aadd);
+                        for (rvi, act) in rv.iter().zip(&iact) {
+                            axpy(-rvi, &amat[act * n..(act + 1) * n], zv);
+                        }
+                        let difference = norm(zv);
+                        difference > f64::EPSILON.sqrt() * nbv[iadd]
+                            || violation > gap_tol + difference * norm(&sol)
+                    };
+                if contradicts {
+                    return Err(Error::Infeasible);
+                }
+                implied.push(iadd);
+                continue 'solve;
             }
 
             // We will take a full step if t2 <= t1.
@@ -664,6 +700,7 @@ pub fn solve_qp(
         } {
             // Remove constraint idel from the active set.
             qr_delete(iact.len(), idel + 1, qmat, rmat, noise);
+            dropped = true;
             // NOTE for some reason swap_remove doesn't perform better
             uv.remove(idel);
             iact.remove(idel);
@@ -677,6 +714,8 @@ pub fn solve_qp(
         }
 
         // Add constraint iadd to the active set.
+        iter += 1;
+        implied.clear();
         uv.push(u);
         iact.push(iadd);
         qr_insert(iact.len(), dv, qmat, noise);
@@ -1459,6 +1498,64 @@ mod tests {
             let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 1, false).unwrap();
             assert_slices_eq(&res.sol, &[10., -1.]);
         }
+    }
+
+    // the third constraint is 1e6 times the difference of the first two, magnifying rounding errors
+    #[test]
+    fn it_works_with_implied_constraints() {
+        let q = [1., 0., 0., 1.];
+        let a = [1., 0., 1., 1e-6, 0., 1.];
+        let b = [1. / 3., 1. / 3. + 0.7e-6, 0.7];
+        let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 2, false).unwrap();
+        assert_slices_eq(&res.sol, &[1. / 3., 0.7]);
+
+        for (b, meq) in [([1. / 3., 1. / 3. + 0.7e-6, 0.71], 3), ([1., 1., -1e-3], 2)] {
+            let err = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, meq, false).unwrap_err();
+            assert_eq!(err, Error::Infeasible);
+        }
+    }
+
+    // equalities fix an inequality at its bound, but rounding obscures how it depends on them. In
+    // the second case one multiple is only rounding.
+    #[test]
+    fn it_works_with_implied_constraints_and_a_wide_range_of_q() {
+        let check = |diagonal: &[f64], c: &[f64], a: &[f64], b: &[f64], meq, expected: &[f64]| {
+            let mut q = vec![0.; c.len() * c.len()];
+            for (val, &curvature) in q.iter_mut().step_by(c.len() + 1).zip(diagonal) {
+                *val = curvature;
+            }
+            let res = solve_qp(&mut q, c, a, b, meq, false).unwrap();
+            for (&actual, &value) in res.sol.iter().zip(expected) {
+                assert_relative_eq!(actual, value, epsilon = 1e-9);
+            }
+        };
+
+        let a = [
+            -0.4, 0.3, 0., //
+            -0.2, 0., 0., //
+            0., 0.4, -0.7, //
+            0., 0., -0.6, //
+            0., -1., 0.4, //
+            2., 0., 1., //
+        ];
+        let b = [0.4, 0.2, 1.4, 1.2, 0., -3.95];
+        check(&[1e6, 1e-5, 1e5], &[0., 1., 0.], &a, &b, 3, &[-1., 0., -2.]);
+
+        let q = [70., 1e-5, 0.005, 5e5, 2., 0.5];
+        let c = [0., 0., 0., 0., -60., -82.];
+        let a = [
+            1.4, 0., 0., -1., 0., 0., //
+            0., 0., 0.5, 0., 0., 0., //
+            0., 0., 0., 0.2, 0., 2., //
+            0., -2., 0., 0., 0., 0.5, //
+            1., 0., -2., 0., 0., 0., //
+            0., -1., 0., 0., 1., -2., //
+            0., 0., 0., -0.6, 0., -0.8, //
+            0., 0., 0., 0., 1., 0., //
+            0., 1., 0., 3., 0., 0., //
+        ];
+        let b = [-2., 0., 2.4, 0.5, 0., -1.4, -1.8, 3., 6.];
+        check(&q, &c, &a, &b, 5, &[0., 0., 0., 2., 0.6, 1.]);
     }
 
     #[test]
