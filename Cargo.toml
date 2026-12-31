@@ -12,4 +12,4 @@ keywords = ["quadratic", "programming", "optimization", "qp", "solver"]
 categories = ["mathematics", "science"]
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
