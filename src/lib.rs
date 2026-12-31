@@ -387,7 +387,7 @@ pub struct Solution {
     ///
     /// They satisfy `Q x + c + A' lagr = 0`, and only those of equalities can be negative.
     pub lagr: Vec<f64>,
-    /// The indices of the active constraints at the optimum.
+    /// The indices of the constraints made active, which can omit others that hold exactly.
     pub iact: Vec<usize>,
     /// The number of constraints added to the active set over the course of the solve.
     pub iter: usize,
@@ -406,6 +406,10 @@ pub struct Solution {
 /// where `A1` is the first `meq` rows of `amat`, and `b1` is the first `meq` elements of `bvec`.
 /// Both `qmat` and `amat` must be in row-major order, e.g. the first elements of amat correspond
 /// to its first row.
+///
+/// `Q` must be symmetric, but only its lower triangle is read. If `meq` exceeds the number of
+/// constraints, they are all equalities. An element of `b2` can be [`f64::INFINITY`], meaning no
+/// bound. Other infinities and NaN aren't checked for, and a NaN can make a constraint be ignored.
 ///
 /// If `factorized` is true, qmat should instead be the inverse of the lower triangular Cholesky
 /// factor of `Q`, i.e. `L^-1` in row-major order where `L L' = Q`. Note that `L^-1` is lower
@@ -1603,6 +1607,31 @@ mod tests {
         ];
         let b = [-2., 0., 2.4, 0.5, 0., -1.4, -1.8, 3., 6.];
         check(&q, &c, &a, &b, 5, &[0., 0., 0., 2., 0.6, 1.]);
+    }
+
+    #[test]
+    fn it_ignores_infinite_bounds_and_the_upper_triangle() {
+        let q = [2., 1., 1., 2.];
+        let c = [-6., -6.];
+        let a = [1., 0., 0., 1.];
+        let b = [f64::INFINITY, 1.];
+        let mut lower = [2., f64::NAN, 1., 2.];
+        let res = solve_qp(&mut lower, &c, &a, &b, 0, false).unwrap();
+        verify_stationarity(&res, &q, &c, &a, 0);
+        verify_solution(&res, -11.25, vec![2.5, 1.], vec![0., 1.5], vec![1], 1);
+
+        let mut inverse = [1., f64::NAN, 0., 1.];
+        let res = solve_qp(&mut inverse, &c, &a, &b, 0, true).unwrap();
+        assert_slices_eq(&res.sol, &[6., 1.]);
+    }
+
+    #[test]
+    fn it_treats_every_constraint_as_an_equality_for_large_meq() {
+        let q = [1., 0., 0., 1.];
+        let a = [1., 0., 0., 1.];
+        let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &[1., 2.], 5, false).unwrap();
+        verify_stationarity(&res, &q, &[0., 0.], &a, 2);
+        verify_solution(&res, 2.5, vec![1., 2.], vec![-1., -2.], vec![0, 1], 2);
     }
 
     #[test]
