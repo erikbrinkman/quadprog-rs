@@ -127,8 +127,15 @@ fn norm(vec: &[f64]) -> f64 {
     if squared.is_normal() {
         squared.sqrt()
     } else {
-        vec.iter().fold(0.0_f64, |acc, &val| acc.hypot(val))
+        norm_scaled(vec)
     }
+}
+
+/// [`norm`] for vectors whose squares overflow or underflow
+#[cold]
+#[inline(never)]
+fn norm_scaled(vec: &[f64]) -> f64 {
+    vec.iter().fold(0.0_f64, |acc, &val| acc.hypot(val))
 }
 
 /// scale a vector
@@ -170,11 +177,11 @@ fn triangular_multiply_grouped(mat: &[f64], stride: usize, vec: &mut [f64]) {
         let rows = &mat[start * stride..];
         let (before, rest) = vec.split_at_mut(start);
         let block: &mut [f64; ROWS] = rest.first_chunk_mut().expect("the block is whole");
-        let mut vals = *block;
         if start > 0 {
-            axpy_rows(vals, rows, stride, before);
+            axpy_rows(*block, rows, stride, before);
         }
         let corner = first_rows(&rows[start..], stride, ROWS);
+        let mut vals = *block;
         for row in 0..ROWS {
             for col in 0..row {
                 vals[col] += vals[row] * corner[row][col];
