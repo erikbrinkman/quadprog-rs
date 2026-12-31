@@ -7,6 +7,9 @@ use std::cmp::min;
 /// relative size below which a computed difference counts as rounding error
 const ROUNDING_TOL: f64 = 1024.0 * f64::EPSILON;
 
+/// how many times below its past peak a value must be before it is recomputed
+const STALE_RATIO: f64 = 64.0;
+
 /// integer sqrt
 fn usqrt(val: usize) -> usize {
     val.isqrt()
@@ -269,6 +272,15 @@ fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64], noise: &m
     }
 }
 
+/// solve transpose(r) * x = b in place, where r is upper triangular, stored as packed columns
+fn packed_solve_transpose(rmat: &[f64], vec: &mut [f64]) {
+    for ind in 0..vec.len() {
+        let start = ind * (ind + 1) / 2;
+        vec[ind] -= dot(&rmat[start..start + ind], &vec[..ind]);
+        vec[ind] /= rmat[start + ind];
+    }
+}
+
 /// solve r * x = b in place, where r is upper triangular, stored as packed columns
 fn packed_solve(rmat: &[f64], vec: &mut [f64]) {
     for ind in (0..vec.len()).rev() {
@@ -276,6 +288,64 @@ fn packed_solve(rmat: &[f64], vec: &mut [f64]) {
         vec[ind] /= rmat[start + ind];
         axpy(-vec[ind], &rmat[start..start + ind], &mut vec[..ind]);
     }
+}
+
+/// recompute the optimum given the active constraints, without the rounding errors of past steps
+///
+/// returns the objective value and the size of the values the rounding errors of `sol` come from.
+/// `coords` is work space.
+#[allow(clippy::too_many_arguments)]
+fn recompute(
+    qmat: &[f64],
+    noise: &[f64],
+    rmat: &[f64],
+    cvec: &[f64],
+    bvec: &[f64],
+    (meq, iact): (usize, &[usize]),
+    coords: &mut [f64],
+    sol: &mut [f64],
+    uv: &mut [f64],
+) -> (f64, f64) {
+    let n = cvec.len();
+    let (fixed, free) = coords.split_at_mut(iact.len());
+    for (coord, &act) in fixed.iter_mut().zip(iact) {
+        *coord = -bvec[act];
+    }
+    packed_solve_transpose(rmat, fixed);
+
+    let mut sol_scale = 0.0;
+    sol.fill(0.0);
+    for (((&coord, grow), row_noise), uvi) in fixed
+        .iter()
+        .zip(qmat.chunks_exact(n))
+        .zip(noise)
+        .zip(uv.iter_mut())
+    {
+        *uvi = coord + dot(grow, cvec);
+        sol_scale += coord.abs() * row_noise.sqrt();
+        axpy(coord, grow, sol);
+    }
+    packed_solve(rmat, uv);
+    for (uvi, &act) in uv.iter_mut().zip(iact) {
+        if act >= meq {
+            *uvi = uvi.max(0.0);
+        }
+    }
+
+    let cnorm = norm(cvec);
+    let rows = qmat.chunks_exact(n).zip(noise).skip(iact.len());
+    for (coord, (grow, row_noise)) in free.iter_mut().zip(rows) {
+        *coord = -dot(grow, cvec);
+        sol_scale += cnorm * row_noise;
+        axpy(*coord, grow, sol);
+    }
+
+    // stationarity gives x'Qx = -c'x - u'b
+    let mut obj = dot(cvec, sol) / 2.0;
+    for (uvi, &act) in uv.iter().zip(iact) {
+        obj -= uvi * bvec[act] / 2.0;
+    }
+    (obj, sol_scale)
 }
 
 /// Errors returned by [`solve_qp`].
@@ -434,8 +504,14 @@ pub fn solve_qp(
 
     let mut iadd;
     let mut iter = 0_usize;
+    // peaks of `obj` and the norm of `sol` since the last recompute, whose rounding errors persist
+    let mut sol_scale = 0.0_f64;
+    let mut obj_scale = 0.0_f64;
+    // the part of `sol_scale` that computing `sol` afresh can't remove
+    let mut sol_floor = 0.0_f64;
+    let mut recomputes = 0_usize;
 
-    while {
+    'solve: while {
         // NOTE Here we store the slack variables so that we can efficiently zero out active
         // constraints incase of numerical imprecision. To avoid this memoty we'd have to either
         // hash the indices (still extra  or suffer quadratic running time.
@@ -454,19 +530,49 @@ pub fn solve_qp(
         // Choose a violated constraint to add to the active set.
         // We choose the constraint with the largest violation.
         // The index of the constraint to add is stored in iadd.
+        // The tolerance is relative to the terms of the slack, so it holds at any scale.
+        let sol_norm = norm(&sol);
+        sol_scale = sol_scale.max(sol_norm);
+        obj_scale = obj_scale.max(obj.abs());
         iadd = q;
         let mut max_violation = 0.0;
-        for (i, (svi, nbvi)) in sv.iter().zip(nbv.iter()).enumerate() {
-            if *svi < -max_violation * nbvi - f64::EPSILON {
+        for (i, ((svi, nbvi), bvi)) in sv.iter().zip(nbv.iter()).zip(bvec).enumerate() {
+            let violation = if i < meq { svi.abs() } else { -svi };
+            if violation > ROUNDING_TOL * (bvi.abs() + nbvi * sol_scale)
+                && violation / nbvi > max_violation
+            {
                 iadd = i;
-                max_violation = -svi / nbvi;
-            } else if i < meq && *svi > max_violation * nbvi + f64::EPSILON {
-                iadd = i;
-                max_violation = svi / nbvi;
+                max_violation = violation / nbvi;
             }
         }
 
-        // not ll constraints are satisfied, so we need to continue
+        // when the largest `sol` was much larger than this one, recompute this one to check it to
+        // its own rounding errors. Limiting how often ensures termination: after the last time, the
+        // tolerance only grows, so each step corrects a real violation and raises the objective.
+        if iadd == q
+            && recomputes < q
+            && (sol_scale > STALE_RATIO * sol_norm.max(sol_floor)
+                || obj_scale > STALE_RATIO * obj.abs()
+                || obj.is_nan())
+        {
+            recomputes += 1;
+            (obj, sol_floor) = recompute(
+                qmat,
+                noise,
+                rmat,
+                cvec,
+                bvec,
+                (meq, &iact),
+                dv,
+                &mut sol,
+                &mut uv,
+            );
+            sol_scale = sol_floor;
+            obj_scale = 0.0;
+            continue 'solve;
+        }
+
+        // not all constraints are satisfied, so we need to continue
         iadd != q
     } {
         iter += 1;
@@ -1266,6 +1372,63 @@ mod tests {
             let err = solve_qp(&mut q, &[0., 0.], &a, &[-1., -1.], 0, false).unwrap_err();
             assert_eq!(err, Error::Infeasible);
         }
+    }
+
+    // rounding leaves the repeated constraint violated by more than machine epsilon
+    #[test]
+    fn it_works_with_repeated_constraints() {
+        let a = [2., 1., 2., 1.];
+        let b = [-1e6 / 3., -1e6 / 3.];
+        for meq in 0..=2 {
+            let res = solve_qp(&mut [5., 1., 1., 3.], &[7., 11.], &a, &b, meq, false).unwrap();
+            let lhs = 2. * res.sol[0] + res.sol[1];
+            assert!(approx::relative_eq!(lhs, b[0], max_relative = 1e-12));
+        }
+        let res = solve_qp(&mut [5.], &[0.], &[2., 2.], &[-1e6, -1e6], 1, false).unwrap();
+        assert_slices_eq(&res.sol, &[-5e5]);
+    }
+
+    // later values carry the rounding errors of the unconstrained minimum until they're recomputed
+    #[test]
+    fn it_works_far_from_the_unconstrained_minimum() {
+        let lower = [1., 0., 0., -1.];
+        let equal = [1., 0., 0., 1.];
+        for (curvature, cost, a, b, meq, expected) in [
+            (1e-8, -100., lower, [1., -0.002], 0, 0.002),
+            (1e-12, -1., lower, [1., -0.1], 0, 0.1),
+            (1e-8, -1e4, equal, [1., 0.2], 2, 0.2),
+        ] {
+            let q = [curvature, 0., 0., 1.];
+            let c = [cost, 0.];
+            let res = solve_qp(&mut q.clone(), &c, &a, &b, meq, false).unwrap();
+            for (&actual, value) in res.sol.iter().zip([1., expected]) {
+                assert_relative_eq!(actual, value, max_relative = 1e-12);
+            }
+            let obj = curvature / 2. + cost + expected * expected / 2.;
+            assert_relative_eq!(res.obj, obj, max_relative = 1e-12);
+        }
+
+        // x <= 1, y >= 0.1 and y <= -0.1
+        let a = [1., 0., 0., -1., 0., 1.];
+        let b = [1., -0.1, -0.1];
+        let err = solve_qp(&mut [1e-12, 0., 0., 1.], &[-1., 0.], &a, &b, 0, false).unwrap_err();
+        assert_eq!(err, Error::Infeasible);
+    }
+
+    #[test]
+    fn it_recomputes_canceled_values() {
+        let res = solve_qp(&mut [1e-8], &[-100.], &[1.], &[0.1], 0, false).unwrap();
+        assert_relative_eq!(res.sol[0], 0.1, max_relative = 1e-12);
+        assert_relative_eq!(res.obj, -10., max_relative = 1e-10);
+        assert_relative_eq!(res.lagr[0], 100. - 1e-9, max_relative = 1e-14);
+    }
+
+    #[test]
+    fn it_works_when_squares_overflow() {
+        let res = solve_qp(&mut [1.], &[-1e200], &[1.], &[1.], 0, false).unwrap();
+        assert_relative_eq!(res.sol[0], 1., max_relative = 1e-12);
+        assert_relative_eq!(res.obj, -1e200, max_relative = 1e-12);
+        assert_relative_eq!(res.lagr[0], 1e200, max_relative = 1e-12);
     }
 
     #[test]
