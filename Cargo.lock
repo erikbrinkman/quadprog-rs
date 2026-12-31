@@ -10,7 +10,7 @@ checksum = "28ac12ddbd5e72509982e9f80db596a54bbf212bf464cfffd33a91c19f210c49"
 
 [[package]]
 name = "quadprog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "approx",
 ]
