@@ -4,6 +4,9 @@
 
 use std::cmp::min;
 
+/// relative size below which a computed difference counts as rounding error
+const ROUNDING_TOL: f64 = 1024.0 * f64::EPSILON;
+
 /// integer sqrt
 fn usqrt(val: usize) -> usize {
     val.isqrt()
@@ -142,19 +145,33 @@ fn left_right_slices<T>(slice: &mut [T], split: usize, len: usize) -> (&mut [T],
 }
 
 /// rotate two rows of an orthogonal factor, given the cosine and sine of the rotation
-fn rotate_rows(cos: f64, sin: f64, left: &mut [f64], right: &mut [f64]) {
+///
+/// the noise of a row is the squared size of the values its rounding errors came from, which
+/// exceeds its own once large values have canceled.
+fn rotate_rows(
+    cos: f64,
+    sin: f64,
+    (left, right): (&mut [f64], &mut [f64]),
+    (left_noise, right_noise): (&mut f64, &mut f64),
+) {
     for (li, ri) in left.iter_mut().zip(right) {
         let temp = cos * *li + sin * *ri;
         *ri = sin * *li - cos * *ri;
         *li = temp;
     }
+    let (cos_sq, sin_sq) = (cos * cos, sin * sin);
+    let temp = cos_sq * *left_noise + sin_sq * *right_noise;
+    *right_noise = sin_sq * *left_noise + cos_sq * *right_noise;
+    *left_noise = temp;
 }
 
 /// Apply orthogonal transformations to `vec` to bring the components beyond the rth to zero.
 /// Apply the same orthogonal transformations to the columns of `mat`.
 ///
+/// `noise` is updated as in [`rotate_rows`].
+///
 /// Note: the trailing elements of `vec` are not actually zeroed out
-fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64]) {
+fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64], noise: &mut [f64]) {
     let n = vec.len();
     debug_assert_eq!(mat.len(), n * n);
     debug_assert!(r <= n);
@@ -169,6 +186,7 @@ fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64]) {
             // Simply swap
             vec[i - 1] = vec[i];
             left.swap_with_slice(right);
+            noise.swap(i - 1, i);
         } else {
             // Compute a Givens rotation.
             let h = vec[i - 1].hypot(vec[i]).copysign(vec[i - 1]);
@@ -176,7 +194,13 @@ fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64]) {
             let gs = vec[i] / h;
             vec[i - 1] = h;
 
-            rotate_rows(gc, gs, left, right);
+            let (left_noise, right_noise) = noise.split_at_mut(i);
+            rotate_rows(
+                gc,
+                gs,
+                (left, right),
+                (&mut left_noise[i - 1], &mut right_noise[0]),
+            );
         }
     }
 }
@@ -184,10 +208,11 @@ fn qr_insert(r: usize, vec: &mut [f64], mat: &mut [f64]) {
 /// Drop the col-1-th column of rmat.
 /// Apply orthogonal transformations to the rows of rmat to restore rmat to upper triangular form.
 /// Apply the same orthogonal transformations to the columns of qmat.
+/// `noise` is updated as in [`rotate_rows`].
 ///
 /// Note that rmat is an r by r upper triangular matrix stored as packed columns.
 /// So the input size is r*(r+1)/2 and the output size is (r-1)*r/2.
-fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64]) {
+fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64], noise: &mut [f64]) {
     let n = usqrt(qmat.len());
     debug_assert_eq!(qmat.len(), n * n);
     debug_assert!(r * (r + 1) / 2 <= rmat.len());
@@ -213,6 +238,7 @@ fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64]) {
             }
 
             left.swap_with_slice(right);
+            noise.swap(i - 1, i);
         } else {
             // Compute a Givens rotation.
             let h = rmat[l - 1].hypot(rmat[l]).copysign(rmat[l - 1]);
@@ -229,7 +255,13 @@ fn qr_delete(r: usize, col: usize, qmat: &mut [f64], rmat: &mut [f64]) {
                 ind += j;
             }
 
-            rotate_rows(gc, gs, left, right);
+            let (left_noise, right_noise) = noise.split_at_mut(i);
+            rotate_rows(
+                gc,
+                gs,
+                (left, right),
+                (&mut left_noise[i - 1], &mut right_noise[0]),
+            );
         }
 
         let (left, right) = left_right_slices(rmat, di, i);
@@ -354,9 +386,10 @@ pub fn solve_qp(
     }
 
     // NOTE we allocate all the work space in one go to remove unnecessary applications
-    let mut work = vec![0.0; n + n + r + r * (r + 1) / 2 + q + q];
+    let mut work = vec![0.0; n + n + n + r + r * (r + 1) / 2 + q + q];
     let (dv, rest) = work.split_at_mut(n);
     let (zv, rest) = rest.split_at_mut(n);
+    let (noise, rest) = rest.split_at_mut(n);
     let (rv_mem, rest) = rest.split_at_mut(r);
     let (rmat, rest) = rest.split_at_mut(r * (r + 1) / 2);
     let (sv, nbv) = rest.split_at_mut(q);
@@ -384,10 +417,10 @@ pub fn solve_qp(
     }
 
     // Set the lower triangle of J to zero.
-    for j in 0..n {
-        for i in j + 1..n {
-            qmat[i + j * n] = 0.0;
-        }
+    for (j, (grow, row_noise)) in qmat.chunks_exact_mut(n).zip(noise.iter_mut()).enumerate() {
+        let (filled, empty) = grow.split_at_mut(j + 1);
+        empty.fill(0.0);
+        *row_noise = dot(filled, filled);
     }
 
     // Calculate the objective value at the unconstrained minimum.
@@ -481,7 +514,16 @@ pub fn solve_qp(
             // are adding to the active set.
             // Store in ztn the rate at which the slack variable is increased. This is used to
             // update the objective value below.
-            let (ztn, t2) = if dot(zv, zv).abs() <= f64::EPSILON {
+            // The step is zero when the constraint depends on the active ones: d_2 is negligible
+            // next to d and within the rounding errors of J_2. Without a J_2 it always does, which
+            // these comparisons miss if they overflow.
+            let free = dot(&dv[iact.len()..], &dv[iact.len()..]);
+            let (ztn, t2) = if iact.len() == n
+                || (free <= f64::EPSILON * dot(dv, dv)
+                    && free
+                        <= (ROUNDING_TOL * nbv[iadd]).powi(2)
+                            * noise[iact.len()..].iter().sum::<f64>())
+            {
                 (0.0, f64::INFINITY)
             } else {
                 let temp_ztn = -dot(zv, aadd);
@@ -515,7 +557,7 @@ pub fn solve_qp(
             partial_step
         } {
             // Remove constraint idel from the active set.
-            qr_delete(iact.len(), idel + 1, qmat, rmat);
+            qr_delete(iact.len(), idel + 1, qmat, rmat, noise);
             // NOTE for some reason swap_remove doesn't perform better
             uv.remove(idel);
             iact.remove(idel);
@@ -531,7 +573,7 @@ pub fn solve_qp(
         // Add constraint iadd to the active set.
         uv.push(u);
         iact.push(iadd);
-        qr_insert(iact.len(), dv, qmat);
+        qr_insert(iact.len(), dv, qmat, noise);
         let start = iact.len() * (iact.len() - 1) / 2;
         rmat[start..start + iact.len()].clone_from_slice(&dv[..iact.len()]);
     }
@@ -570,7 +612,7 @@ mod tests {
         // so the inner loop hits the early-continue branch.
         let mut qmat = [1.0, 0.0, 0.0, 1.0];
         let mut rmat = [0.0, 1.0, 0.0];
-        qr_delete(2, 0, &mut qmat, &mut rmat);
+        qr_delete(2, 0, &mut qmat, &mut rmat, &mut [1.0, 1.0]);
     }
 
     fn assert_slices_eq(actual: &[f64], expected: &[f64]) {
@@ -1208,6 +1250,24 @@ mod tests {
         assert_eq!(err.to_string(), "optimization is infeasible");
     }
 
+    // an absolute tolerance calls these infeasible
+    #[test]
+    fn it_works_at_any_scale_of_q() {
+        for scale in [1e-12, 1e-6, 1., 1e6, 1e12] {
+            let mut q = [scale, 0., 0., scale];
+            let res = solve_qp(&mut q, &[0., 0.], &[-1., 0.], &[-1.], 0, false).unwrap();
+            assert_slices_eq(&res.sol, &[1., 0.]);
+            assert!(approx::relative_eq!(res.obj, scale / 2., epsilon = 0.0));
+            assert_eq!(res.iact, [0]);
+
+            // x + y <= -1 and x + y >= 1
+            let mut q = [scale, 0., 0., 3. * scale];
+            let a = [1., 1., -1., -1.];
+            let err = solve_qp(&mut q, &[0., 0.], &a, &[-1., -1.], 0, false).unwrap_err();
+            assert_eq!(err, Error::Infeasible);
+        }
+    }
+
     #[test]
     fn norm_works_when_squares_overflow_or_underflow() {
         for scale in [0., 1e-200, 1., 1e200] {
@@ -1223,6 +1283,19 @@ mod tests {
         let (a, b) = ([1e308, 1., -1.], [1., 1.5, -1.5]);
         let err = solve_qp(&mut [1.8], &[0.5], &a, &b, 3, false).unwrap_err();
         assert_eq!(err, Error::Infeasible);
+    }
+
+    // the second constraint looks dependent on the first next to the largest terms, but isn't
+    #[test]
+    fn it_works_with_nearly_dependent_constraints() {
+        for (q, a, b) in [
+            ([1e-10, 0., 0., 1e6], [1., 0., 1., 1.], [10., 9.]),
+            ([1e-16, 0., 0., 1.], [1., 0., 1., 1.], [10., 9.]),
+            ([1., 0., 0., 1.], [1., 0., 1., 1e-8], [10., 9.99999999]),
+        ] {
+            let res = solve_qp(&mut q.clone(), &[0., 0.], &a, &b, 1, false).unwrap();
+            assert_slices_eq(&res.sol, &[10., -1.]);
+        }
     }
 
     #[test]
